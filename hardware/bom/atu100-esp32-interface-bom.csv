@@ -7,7 +7,7 @@ Qty,References,Value,Manufacturer part number,Footprint,Notes
 1,F1,500mA hold,Bourns MF-MSMF050-2,Fuse_1812_4532Metric,
 1,J1,12V IN,Phoenix Contact 1729128,"TerminalBlock_Phoenix_MKDS-1,5-2-5.08_1x02_P5.08mm_Horizontal",
 1,J2,To ATU PROG,Sullins PREC005SAAN-RC,PinHeader_1x05_P2.54mm_Vertical,5-wire 0.1in jumper cable to the ATU PROG header
-1,J3,PICkit (optional),Sullins PREC005SAAN-RC,PinHeader_1x05_P2.54mm_Vertical,"Optional, for a PICkit during PIC debugging"
+0,J3,PICkit (DNP),Sullins PREC005SAAN-RC,PinHeader_1x05_P2.54mm_Vertical,Do not populate: recovery header for a PICkit
 1,J4,DevKitC left,Sullins PPTC191LFBN-RC,PinSocket_1x19_P2.54mm_Vertical,For ESP32-DevKitC V4. Check row spacing against your DevKit
 1,J5,DevKitC right,Sullins PPTC191LFBN-RC,PinSocket_1x19_P2.54mm_Vertical,For ESP32-DevKitC V4. Check row spacing against your DevKit
 1,Q1,MMBT3906,onsemi MMBT3906LT1G,SOT-23,
