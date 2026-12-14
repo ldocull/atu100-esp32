@@ -1,0 +1,27 @@
+[package]
+name = "atu100-esp32"
+version = "0.1.0"
+authors = ["Larry D O'Cull <WR9R>"]
+edition = "2021"
+resolver = "2"
+rust-version = "1.82"
+description = "Network front end for the N7DDC ATU-100 Extended tuner (ESP32, ESP-IDF std)"
+
+[[bin]]
+name = "atu100-esp32"
+harness = false # no built-in test harness on the target; pure-logic modules are tested on the PC
+
+[profile.release]
+opt-level = "s"
+
+[profile.dev]
+debug = true    # symbols stay on the PC, they are not flashed
+opt-level = "z"
+
+[dependencies]
+log = "0.4"
+esp-idf-svc = { version = "0.54", features = ["critical-section", "embassy-time-driver", "embassy-sync"] }
+embassy-time = { version = "0.5", features = ["generic-queue-8"] }
+
+[build-dependencies]
+embuild = "0.33.7"

@@ -1,0 +1,17 @@
+[build]
+target = "xtensa-esp32-espidf"
+
+[target.xtensa-esp32-espidf]
+linker = "ldproxy"
+runner = "espflash flash --monitor"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32"
+ESP_IDF_VERSION = "v5.5.5"
+# "global" keeps ESP-IDF in ~/.espressif, out of this folder. That avoids Windows path-length
+# problems and means every clone shares one ESP-IDF install.
+ESP_IDF_TOOLS_INSTALL_DIR = "global"

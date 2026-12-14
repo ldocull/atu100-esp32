@@ -1,0 +1,10 @@
+{
+  "rust-analyzer.cargo.target": "xtensa-esp32-espidf",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.server.extraEnv": { "RUSTUP_TOOLCHAIN": "esp" },
+  "VsCodeTaskButtons.showCounter": false,
+  "VsCodeTaskButtons.tasks": [
+    { "label": "$(zap) Flash", "task": "Flash & monitor (USB)", "tooltip": "Build release, flash over USB and open the serial monitor" },
+    { "label": "$(beaker) Test", "task": "Test logic on PC", "tooltip": "Run the pure-logic unit tests on this PC" }
+  ]
+}

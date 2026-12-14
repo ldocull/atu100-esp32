@@ -1,0 +1,12 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Fetch original 3.2 sources",
+      "type": "shell",
+      "command": "sh scripts/fetch-upstream.sh",
+      "windows": { "command": "powershell -ExecutionPolicy Bypass -File scripts/fetch-upstream.ps1" },
+      "problemMatcher": []
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "cargo build --release",
+      "type": "shell",
+      "command": "cargo build --release",
+      "group": "build",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Flash & monitor (USB)",
+      "type": "shell",
+      "command": "cargo run --release",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Monitor only",
+      "type": "shell",
+      "command": "espflash monitor",
+      "problemMatcher": []
+    },
+    {
+      "label": "Erase flash (clears Wi-Fi and memories)",
+      "type": "shell",
+      "command": "espflash erase-flash",
+      "problemMatcher": []
+    },
+    {
+      "label": "Test logic on PC",
+      "type": "shell",
+      "command": "rustc +stable --edition 2021 --test src/logic/mod.rs -o logic-tests && ./logic-tests",
+      "windows": {
+        "command": "rustc +stable --edition 2021 --test src/logic/mod.rs -o logic-tests.exe; if ($?) { ./logic-tests.exe }"
+      },
+      "group": "test",
+      "problemMatcher": ["$rustc"]
+    }
+  ]
+}

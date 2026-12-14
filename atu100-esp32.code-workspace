@@ -1,0 +1,20 @@
+{
+  "folders": [
+    { "name": "esp32 (Rust)", "path": "esp32" },
+    { "name": "pic (XC8)", "path": "pic" },
+    { "name": "hardware (KiCad 9)", "path": "hardware" },
+    { "name": "docs", "path": "docs" }
+  ],
+  "settings": {
+    "files.trimTrailingWhitespace": true,
+    "files.insertFinalNewline": true
+  },
+  "extensions": {
+    "recommendations": [
+      "rust-lang.rust-analyzer",
+      "tamasfe.even-better-toml",
+      "microchip.mplab-extension-pack",
+      "spencerwmiles.vscode-task-buttons"
+    ]
+  }
+}

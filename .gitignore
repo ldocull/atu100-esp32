@@ -1,0 +1,24 @@
+# Rust / ESP-IDF
+esp32/target/
+esp32/.embuild/
+esp32/logic-tests
+esp32/logic-tests.exe
+esp32/*.pdb
+
+# PIC / MPLAB
+pic/upstream/
+pic/build/
+pic/out/
+pic/_build/
+pic/**/*.hex.bak
+
+# KiCad
+hardware/kicad/*-backups/
+hardware/kicad/fp-info-cache
+hardware/kicad/*.kicad_prl
+hardware/kicad/~*.lck
+hardware/kicad/production/
+
+# OS / editors
+.DS_Store
+Thumbs.db
