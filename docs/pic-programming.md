@@ -45,3 +45,18 @@ solder in a 5-pin 0.1" strip.
 
 Our firmware keeps the original EEPROM layout, so settings in cells 0 to 0x35 carry over. Set
 "Preserve EEPROM" in IPE if you want them kept.
+
+## Programming from the ESP32 (planned, step 3)
+
+The interface board can drive MCLR to 9 V, and has a level shifter on DAT and CLK, so the ESP32
+can program the PIC itself. This covers the very first flash too. The plan:
+
+- **Backup:** read the PIC's program memory, configuration words and EEPROM, and save them as a
+  hex file on the PC.
+- **Flash and verify:** take a hex file sent over USB (or later, Wi-Fi), write it, read it back,
+  and compare. EEPROM settings are kept unless you ask otherwise.
+- **Safety:** programming is refused while RF is present. Every relay drops out while the PIC
+  is in programming mode.
+
+Until that works, use a PICkit as described above. It also stays useful for stepping through PIC
+code in a debugger.

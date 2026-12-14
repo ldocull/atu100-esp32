@@ -5,9 +5,10 @@
 //! port 4649 server, the memory table and rigctld polling are added in step 3 of the plan.
 //!
 //! Wiring (see docs/hardware.md):
-//!   GPIO17 (U2TXD) -> PIC RB7 (display SDA pin)        3.3 V into the PIC
-//!   GPIO16 (U2RXD) <- PIC RB6 (display SCL pin)        through a 10k / 20k divider
-//!   GND            -- ATU GND
+//!   GPIO17 (U2TXD) -> level shifter -> PROG pin 4, DAT / RB7 (PIC RX)
+//!   GPIO16 (U2RXD) <- level shifter <- PROG pin 5, CLK / RB6 (PIC TX)
+//!   GND            -- PROG pin 3
+//! The same two lines carry ICSP when the ESP32 programs the PIC (step 3).
 
 mod logic;
 

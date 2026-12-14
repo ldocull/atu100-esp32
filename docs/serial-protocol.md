@@ -2,8 +2,8 @@
 
 - **Link:** software UART on the PIC's display pins. PIC TX = RB6 (SCL), PIC RX = RB7 (SDA).
   9600 baud, 8N1, idle high.
-- **Levels:** the PIC TX (5 V) goes through a 10k / 20k divider to ESP32 GPIO16. ESP32 GPIO17
-  (3.3 V) connects straight to RB7.
+- **Levels:** both lines go through the interface board's BSS138 level shifter. ESP32 GPIO16
+  is RX and GPIO17 is TX.
 - **Framing:** ASCII lines ending in `\n`. Senders may add `\r`, and receivers ignore it. Maximum
   line length is 64 bytes.
 - The PIC answers each command with one line. It may also send `D` and `I` lines on its own at
