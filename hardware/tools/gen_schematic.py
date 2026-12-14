@@ -178,7 +178,7 @@ def xform(x, y, X, Y, rot):
 
 
 def place_symbol(lib_id, ref, value, X, Y, rot=0, footprint="", props=None, conns=None,
-                 text_side="right", in_bom=True, nc_names=None):
+                 text_side="right", in_bom=True, nc_names=None, dnp=False):
     """conns: {pin number: net}. Pins not in conns get a no-connect flag."""
     if lib_id not in used_libs:
         used_libs[lib_id] = lib_symbol(lib_id)
@@ -212,7 +212,7 @@ def place_symbol(lib_id, ref, value, X, Y, rot=0, footprint="", props=None, conn
 
     s = ["symbol", ["lib_id", Q(lib_id)], ["at", fmt(X), fmt(Y), fmt(rot)], ["unit", "1"],
          ["in_bom", "yes" if in_bom else "no"], ["on_board", "yes" if in_bom else "no"],
-         ["dnp", "no"], ["uuid", uid()],
+         ["dnp", "yes" if dnp else "no"], ["uuid", uid()],
          prop("Reference", ref, rp, hide=is_power, j=just),
          prop("Value", value, vp, j=just),
          prop("Footprint", footprint, (X, Y), hide=True),
@@ -306,7 +306,7 @@ G = 2.54
 
 # Title notes
 add_text("ATU-100 Extended ESP32 interface board", 20, 15, size=2.54)
-add_text("ESP32-DevKitC (38-pin) plugs into J4/J5. Cable J2 goes to the ATU PROG header "
+add_text("ESP32-DevKitC-32E (38-pin) plugs into J4/J5. Cable J2 goes to the ATU PROG header "
          "(where the display was). See docs/hardware.md.", 20, 21)
 
 # ---- 12 V in and 5 V for the DevKit ---------------------------------------------------------
@@ -386,15 +386,16 @@ pwr_flag("+5V_ATU", 170.18, 228.6)
 # ---- ATU connectors -----------------------------------------------------------------------
 add_text("To the ATU PROG header (cable), and PICkit pass-through", 255, 32, size=1.778)
 prog = {"1": "MCLR", "2": "+5V_ATU", "3": "GND", "4": "DAT_5V", "5": "CLK_5V"}
-for ref, val, x in (("J2", "To ATU PROG", 284.48), ("J3", "PICkit (optional)", 345.44)):
+for ref, val, x in (("J2", "To ATU PROG", 284.48), ("J3", "PICkit (DNP)", 345.44)):
     place_symbol("Connector_Generic:Conn_01x05", ref, val, x, 55.88,
                  footprint="Connector_PinHeader_2.54mm:PinHeader_1x05_P2.54mm_Vertical",
-                 props={"MPN": "Sullins PREC005SAAN-RC"}, conns=prog, text_side="above")
+                 props={"MPN": "Sullins PREC005SAAN-RC"}, conns=prog, text_side="above",
+                 dnp=(ref == "J3"))
 add_text("Pin 1 MCLR, 2 +5V, 3 GND, 4 DAT (RB7), 5 CLK (RB6): same order as the ATU PROG\n"
          "header and PICkit pins 1-5. Unplug the PICkit while the ESP32 is in use.", 255, 72)
 
 # ---- ESP32 DevKitC ------------------------------------------------------------------------
-add_text("ESP32-DevKitC V4 (38-pin), on two 1x19 sockets. Check the row spacing on your board.",
+add_text("ESP32-DevKitC-32E (38-pin), on two 1x19 sockets. Check the row spacing on your board.",
          255, 95, size=1.778)
 left = ["3V3", "EN", "VP/36", "VN/39", "IO34", "IO35", "IO32", "IO33", "IO25", "IO26", "IO27",
         "IO14", "IO12", "GND", "IO13", "SD2", "SD3", "CMD", "5V"]

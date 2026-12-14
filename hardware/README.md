@@ -21,5 +21,6 @@ Notes:
   standard ones.
 - The BOM part numbers were chosen as common parts stocked by both DigiKey and Mouser. They
   have not been checked for live stock or price.
-- The ESP32 DevKit sockets J4 and J5 assume the 38-pin ESP32-DevKitC V4 pinout. Check yours
-  before laying out the PCB.
+- J4 and J5 take an ESP32-DevKitC-32E (38-pin). Measure the spacing between its two pin
+  rows before placing the sockets on the PCB.
+- J3 (PICkit pass-through) is marked do-not-populate. It is there for recovery only.
