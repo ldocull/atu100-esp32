@@ -22,3 +22,4 @@ hardware/kicad/production/
 # OS / editors
 .DS_Store
 Thumbs.db
+pic/test/build/

@@ -21,8 +21,16 @@
 | `A 1` / `A 0` | The PIC's own SWR-triggered Auto mode on or off. Saved to EEPROM cell 2, as the button does | `OK` |
 | `V` | Firmware version | `I ATU-100 EXT 3.2-esp <n>` |
 
-An unknown or malformed command gets `E <reason>`. A command other than `X`, `R` or `V`
-received during a tune gets `E busy`.
+An unknown or malformed command gets `E <reason>`: `E unknown`, `E args`, or `E test mode` (a `T`
+while the PIC is in button test mode). A command other than `X`, `R` or `V` received during a tune
+gets `E busy`. `X` when no tune is running just answers `OK`. Commands are case-insensitive, and
+an empty line is ignored.
+
+`S` does not write EEPROM. The PIC saves L, C and W to EEPROM after each tune, as stock, and
+restores them at power-up.
+
+At start-up the PIC sends `I ATU-100 EXT 3.2-esp <n>`, followed by `I test mode` or
+`I fast test` when the board was powered up with those buttons held.
 
 ## Status fields (in `R` and `D` lines)
 

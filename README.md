@@ -36,6 +36,7 @@ tasks and extension recommendations.
 1. Interface board: KiCad 9 schematic and BOM (DigiKey, Mouser), with the Recom supply, the
    level shifter and the high-voltage MCLR switch. *Schematic draft 0.1 done.*
 2. PIC firmware: port 3.2 to XC8, drop the display code, add the serial commands, turn LVP on.
+   *Ported; host tests pass; not yet run on hardware.*
 3. ESP32 firmware: PIC programmer, plus a `pic-prog` command and a VS Code task that flash the
    PIC's .hex through the ESP32's USB. Also the Wi-Fi setup hotspot, UDP discovery, the
    `tuner::` server on port 4649, the frequency memory, and rigctld.

@@ -1,0 +1,53 @@
+# Builds the PIC16F1938 firmware with Microchip's free XC8 compiler and runs the host tests.
+name: PIC firmware
+
+on:
+  push:
+    paths: ["pic/**", ".github/workflows/pic.yml"]
+  pull_request:
+    paths: ["pic/**", ".github/workflows/pic.yml"]
+  workflow_dispatch:
+
+env:
+  XC8_VERSION: "3.10"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host tests (gcc)
+        run: make -C pic/test
+
+      - name: Cache XC8
+        id: cache-xc8
+        uses: actions/cache@v4
+        with:
+          path: /opt/microchip/xc8
+          key: xc8-${{ env.XC8_VERSION }}-linux-x64
+
+      - name: Install XC8
+        if: steps.cache-xc8.outputs.cache-hit != 'true'
+        run: |
+          f=xc8-v${XC8_VERSION}-full-install-linux-x64-installer.run
+          curl -fsSL -o "$f" "https://ww1.microchip.com/downloads/aemDocuments/documents/DEV/ProductDocuments/SoftwareTools/$f"
+          chmod +x "$f"
+          sudo "./$f" --mode unattended --unattendedmodeui none --netservername localhost \
+            --LicenseType FreeMode --prefix "/opt/microchip/xc8/v${XC8_VERSION}"
+
+      - name: Build
+        working-directory: pic
+        run: |
+          export PATH="/opt/microchip/xc8/v${XC8_VERSION}/bin:$PATH"
+          xc8-cc --version
+          mkdir -p out
+          xc8-cc -mcpu=16F1938 -std=c99 -O2 -Wall -mwarn=-3 \
+            "-msummary=-psect,-class,+mem,-hex,-file" \
+            -o out/atu100-pic.hex \
+            src/main.c src/atu.c src/uart.c src/hw.c src/config.c
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atu100-pic-hex
+          path: pic/out/atu100-pic.hex

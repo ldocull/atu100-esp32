@@ -39,7 +39,9 @@ solder in a 5-pin 0.1" strip.
 
 ## Flashing
 
-- From VS Code: the MPLAB extension's **Program** action, once the XC8 project exists (step 2).
+- From VS Code: open the `pic` folder and use the MPLAB extension's **Program** action. The
+  project (`pic/.vscode/atu100-pic.mplab.json`) is set for a PICkit 5, with target power off and
+  "Preserve EEPROM" on. See [pic/README.md](../pic/README.md).
 - Or MPLAB IPE: select device PIC16F1938 and your tool, then **Browse** to the hex file and
   click **Program**.
 

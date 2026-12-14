@@ -2,10 +2,81 @@
   "version": "2.0.0",
   "tasks": [
     {
+      "label": "Make out folder",
+      "type": "shell",
+      "command": "mkdir -p out",
+      "windows": {
+        "command": "New-Item -ItemType Directory -Force out | Out-Null"
+      },
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Build PIC firmware (xc8-cc)",
+      "detail": "Command-line build to out/atu100-pic.hex. Needs xc8-cc on PATH. The MPLAB extension's own Build works too.",
+      "type": "shell",
+      "command": "xc8-cc",
+      "args": [
+        "-mcpu=16F1938",
+        "-std=c99",
+        "-O2",
+        "-Wall",
+        "-mwarn=-3",
+        "-msummary=-psect,-class,+mem,-hex,-file",
+        "-o",
+        "out/atu100-pic.hex",
+        "src/main.c",
+        "src/atu.c",
+        "src/uart.c",
+        "src/hw.c",
+        "src/config.c"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": {
+        "owner": "xc8",
+        "fileLocation": [
+          "relative",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(.*):(\\d+):(\\d+):\\s+(warning|error):\\s+(.*)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "severity": 4,
+          "message": 5
+        }
+      },
+      "dependsOn": "Make out folder"
+    },
+    {
+      "label": "Host tests (gcc)",
+      "detail": "Checks the serial command parser and the software UART timing on the PC. Needs gcc and make.",
+      "type": "shell",
+      "command": "make -C test",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "test",
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
       "label": "Fetch original 3.2 sources",
       "type": "shell",
       "command": "sh scripts/fetch-upstream.sh",
-      "windows": { "command": "powershell -ExecutionPolicy Bypass -File scripts/fetch-upstream.ps1" },
+      "windows": {
+        "command": "powershell -ExecutionPolicy Bypass -File scripts/fetch-upstream.ps1"
+      },
       "problemMatcher": []
     }
   ]
