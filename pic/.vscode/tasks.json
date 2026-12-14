@@ -15,11 +15,12 @@
     },
     {
       "label": "Build PIC firmware (xc8-cc)",
-      "detail": "Command-line build to out/atu100-pic.hex. Needs xc8-cc on PATH. The MPLAB extension's own Build works too.",
+      "detail": "Command-line build to out/atu100-pic.hex. Needs xc8-cc on PATH and XC8_DFP set to the PIC12-16F1xxx_DFP pack's xc8 folder (see README). The MPLAB extension's own Build needs neither.",
       "type": "shell",
       "command": "xc8-cc",
       "args": [
         "-mcpu=16F1938",
+        "-mdfp=${env:XC8_DFP}",
         "-std=c99",
         "-O2",
         "-Wall",

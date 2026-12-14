@@ -10,6 +10,7 @@ on:
 
 env:
   XC8_VERSION: "3.10"
+  DFP_VERSION: "1.8.254"
 
 jobs:
   build:
@@ -25,7 +26,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /opt/microchip/xc8
-          key: xc8-${{ env.XC8_VERSION }}-linux-x64
+          key: xc8-${{ env.XC8_VERSION }}-dfp-${{ env.DFP_VERSION }}-linux-x64
 
       - name: Install XC8
         if: steps.cache-xc8.outputs.cache-hit != 'true'
@@ -35,6 +36,11 @@ jobs:
           chmod +x "$f"
           sudo "./$f" --mode unattended --unattendedmodeui none --netservername localhost \
             --LicenseType FreeMode --prefix "/opt/microchip/xc8/v${XC8_VERSION}"
+          # XC8 3.x needs the device pack (DFP) separately
+          p=Microchip.PIC12-16F1xxx_DFP.${DFP_VERSION}.atpack
+          curl -fsSL -o "$p" "https://packs.download.microchip.com/$p"
+          sudo mkdir -p /opt/microchip/xc8/dfp
+          sudo unzip -q "$p" -d /opt/microchip/xc8/dfp
 
       - name: Build
         working-directory: pic
@@ -42,7 +48,7 @@ jobs:
           export PATH="/opt/microchip/xc8/v${XC8_VERSION}/bin:$PATH"
           xc8-cc --version
           mkdir -p out
-          xc8-cc -mcpu=16F1938 -std=c99 -O2 -Wall -mwarn=-3 \
+          xc8-cc -mcpu=16F1938 -mdfp=/opt/microchip/xc8/dfp/xc8 -std=c99 -O2 -Wall -mwarn=-3 \
             "-msummary=-psect,-class,+mem,-hex,-file" \
             -o out/atu100-pic.hex \
             src/main.c src/atu.c src/uart.c src/hw.c src/config.c

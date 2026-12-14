@@ -39,8 +39,10 @@ Status: **ported, not yet run on hardware.** The host tests pass, and CI builds 
 
 Other ways to build:
 
-- **Terminal → Run Build Task** runs `xc8-cc` directly (needs it on PATH) and writes
-  `out/atu100-pic.hex`.
+- **Terminal → Run Build Task** runs `xc8-cc` directly and writes `out/atu100-pic.hex`. It needs
+  `xc8-cc` on PATH, and the environment variable `XC8_DFP` set to the device pack's `xc8` folder,
+  because XC8 3.x doesn't include device support. The MPLAB extension downloads the pack to
+  `~/.mchp_packs/Microchip/PIC12-16F1xxx_DFP/<version>/xc8`; that path works.
 - The **Host tests (gcc)** task runs `make -C test` (needs gcc and make; on Windows use MSYS2 or
   WSL). No XC8 needed.
 - To read the original sources side by side, run the task **Fetch original 3.2 sources**. It
