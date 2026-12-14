@@ -32,21 +32,30 @@ header, where the display used to go. It uses that header for two jobs:
 The shifter is needed for two reasons. In programming mode, the PIC's DAT and CLK inputs need
 0.8 × VDD (4 V) to read a high. And the PIC's 5 V TX must not drive an ESP32 pin directly.
 
-The ESP32 gets its own 3.3 V from the board's 12 V supply, through a Recom R-78E3.3-1.0 on the
-interface board. The ATU's 78L05 is rated for about 100 mA and must not power the ESP32.
+The ESP32 DevKit is powered from the board's 12 V through a Recom R-78E5.0-1.0. That feeds the
+DevKit's 5V pin through a Schottky diode, so plugging in USB at the same time is safe, and the
+DevKit's own regulator makes its 3.3 V. The ATU's 78L05 is rated for about 100 mA and must not
+power the ESP32.
+
+The ATU board has a 0.1 uF capacitor (C20) from MCLR to ground. With R7 (330 ohm), the rise to
+Vpp takes about 30 us. PICkits program these boards through the same header, so this should be
+fine. If entering programming mode fails on the bench, lower R7 or remove C20. C20 only filters
+the reset line.
 
 ## Interface board (step 1)
 
 KiCad 9 project in `hardware/kicad/`:
 
-- an ESP32-WROOM-32 DevKit on 2 x 19 headers, with USB for flashing both chips and for logs
-- a Recom R-78E3.3-1.0 (12 V in, 3.3 V out at 1 A) with input and output capacitors, and a
-  reverse-polarity diode
+- an ESP32-DevKitC V4 (38-pin, WROOM-32) on 2 x 19 sockets, with USB for flashing both chips
+  and for logs
+- a 500 mA polyfuse and a reverse-polarity Schottky, then a Recom R-78E5.0-1.0 (12 V in, 5 V out
+  at 1 A) for the DevKit
 - a 12 V input connector, wired in parallel with the ATU's DC jack
 - a 5-pin cable connector to the ATU's PROG header
 - a 2-channel BSS138 bidirectional level shifter between 3.3 V and the ATU's 5 V, for DAT and CLK
-- the MCLR switch: a 78L09 from 12 V, and a high-side PNP switched by an NPN from one ESP32
-  GPIO for 9 V. A second NPN from another GPIO pulls MCLR to 0 V. With both off, MCLR floats
-  and the board's R16 pull-up holds it at 5 V.
+- Vpp: an LM317L set to 8.7 V. The PIC16F1938 needs 8.0 to 9.0 V on MCLR for programming.
+- the MCLR switch: a high-side PNP (Q1), driven by an NPN (Q2) from GPIO25, connects Vpp through
+  R7. A second NPN (Q3) on GPIO26 pulls MCLR to 0 V for reset. With both off, the ATU's R16
+  holds MCLR at 5 V and the PIC runs. Pull-downs keep both switches off while the ESP32 boots.
 
-Part numbers for the BOM come from DigiKey and Mouser.
+The schematic is in `hardware/kicad/`, with a PDF copy beside it. The BOM is `hardware/bom/atu100-esp32-interface-bom.csv`.

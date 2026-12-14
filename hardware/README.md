@@ -1,7 +1,25 @@
 # Interface board (KiCad 9)
 
-Status: **not started** (step 1 of the plan). See [docs/hardware.md](../docs/hardware.md) for
-what goes on the board.
+Status: **schematic draft 0.1**. No PCB layout yet.
 
-Open `kicad/atu100-esp32-interface.kicad_pro` in KiCad 9 once it exists. The BOM will be
-`bom/atu100-esp32-interface-bom.csv`, with DigiKey and Mouser part numbers.
+| File | What |
+| --- | --- |
+| `kicad/atu100-esp32-interface.kicad_pro` | KiCad project. Open it in KiCad 9 and accept the file-format upgrade |
+| `kicad/atu100-esp32-interface.kicad_sch` | Schematic, 1 sheet (A3) |
+| `kicad/atu100-esp32-interface.pdf` | Same, as a PDF for viewing on GitHub |
+| `bom/atu100-esp32-interface-bom.csv` | BOM with manufacturer part numbers. Search them on DigiKey or Mouser |
+| `tools/gen_schematic.py` | The script that drew the first draft. From here on, edit in KiCad |
+
+What's on the board, and why: [docs/hardware.md](../docs/hardware.md).
+
+Notes:
+
+- Every connection in the draft is made with net labels at the pins, so it is correct as drawn
+  but not pretty. Rearrange it and draw wires as you like. The netlist was checked with KiCad's
+  command-line netlist export.
+- The symbols are KiCad's standard libraries, embedded in the file. Footprints are KiCad
+  standard ones.
+- The BOM part numbers were chosen as common parts stocked by both DigiKey and Mouser. They
+  have not been checked for live stock or price.
+- The ESP32 DevKit sockets J4 and J5 assume the 38-pin ESP32-DevKitC V4 pinout. Check yours
+  before laying out the PCB.
