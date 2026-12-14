@@ -88,10 +88,6 @@ uint8_t bcd2dec(uint8_t bcd) {
     return (uint8_t)((bcd >> 4) * 10 + (bcd & 0x0F));
 }
 
-uint8_t dec2bcd(uint8_t dec) {
-    return (uint8_t)(((dec / 10) << 4) | (dec % 10));
-}
-
 // Default settings for a blank chip: the EEPROM image from the stock 3.2 hex file (BCD values,
 // same layout). Programming with "Preserve EEPROM" keeps the board's own settings instead.
 __EEPROM_DATA(0x4E, 0x01, 0x00, 0x15, 0x13, 0x05, 0x00, 0x01);  // 0x00

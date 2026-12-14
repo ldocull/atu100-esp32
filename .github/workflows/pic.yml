@@ -52,6 +52,19 @@ jobs:
             "-msummary=-psect,-class,+mem,-hex,-file" \
             -o out/atu100-pic.hex \
             src/main.c src/atu.c src/uart.c src/hw.c src/config.c
+          python3 - <<'PY'
+          # Print the configuration words from the hex (byte address 0x1000E = word 0x8007)
+          data, base = {}, 0
+          for line in open("out/atu100-pic.hex"):
+              n, a, t = int(line[1:3], 16), int(line[3:7], 16), int(line[7:9], 16)
+              b = bytes.fromhex(line[9:9 + 2 * n])
+              if t == 4: base = int.from_bytes(b, "big") << 16
+              elif t == 0: data.update({base + a + i: x for i, x in enumerate(b)})
+          w = lambda addr: data[addr] | data[addr + 1] << 8
+          c1, c2 = w(0x1000E), w(0x10010)
+          print(f"CONFIG1 = {c1:#06x}, CONFIG2 = {c2:#06x}, LVP = {c2 >> 13 & 1}")
+          assert c2 >> 13 & 1, "LVP must be on"
+          PY
 
       - uses: actions/upload-artifact@v4
         with:

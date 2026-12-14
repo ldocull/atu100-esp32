@@ -38,7 +38,7 @@
 #define Ind_22    LATAbits.LATA5
 #define Ind_45    LATAbits.LATA4
 
-#define CLRWDT() asm("CLRWDT")
+// CLRWDT() comes from <xc.h>
 
 void pic_init(void);
 void delay_ms(uint16_t ms);
@@ -53,6 +53,5 @@ void ee_write(uint8_t addr, uint8_t value);
 uint8_t button(uint8_t pin, uint8_t ms, uint8_t active);
 
 uint8_t bcd2dec(uint8_t bcd);
-uint8_t dec2bcd(uint8_t dec);
 
 #endif

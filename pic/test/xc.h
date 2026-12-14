@@ -23,3 +23,4 @@ XC_REGS(XC_DECL)
 #define __EEPROM_DATA(a, b, c, d, e, f, g, h) extern int xc_eeprom_dummy
 #define __interrupt()
 #define asm(x) ((void)0)
+#define CLRWDT() ((void)0)

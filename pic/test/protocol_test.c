@@ -26,7 +26,6 @@ void delay_ms(uint16_t ms) { (void)ms; }
 uint16_t adc_sample(uint8_t ch) { return ch ? 500 : 20; }   // 500 mV forward, 20 mV reverse
 uint8_t button(uint8_t p, uint8_t ms, uint8_t a) { (void)p; (void)ms; (void)a; return 0; }
 uint8_t bcd2dec(uint8_t b) { return (uint8_t)((b >> 4) * 10 + (b & 15)); }
-uint8_t dec2bcd(uint8_t d) { return d; }
 void pic_init(void) {}
 
 static void expect(const char *cmd, uint8_t busy, const char *reply) {
