@@ -7,8 +7,13 @@ use esp_idf_svc::http::server::{Configuration, EspHttpServer};
 use esp_idf_svc::http::Method;
 use esp_idf_svc::io::Write;
 
+use crate::hex::Image;
+use crate::icsp::Options;
 use crate::link::{flags, Command};
-use crate::SharedRef;
+use crate::{PicJob, SharedRef};
+
+/// Largest hex upload accepted (a full PIC16F1938 image is about 90 kB).
+const MAX_HEX: usize = 160 * 1024;
 
 /// The PIC is "online" if a status frame arrived within this time.
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -55,7 +60,93 @@ pub fn start(shared: SharedRef) -> Result<EspHttpServer<'static>> {
         })?;
     }
 
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/pic/status", Method::Get, move |req| -> Result<()> {
+            let json = {
+                let s = shared.lock().unwrap();
+                format!(
+                    "{{\"state\":\"{}\",\"msg\":\"{}\",\"progress\":{}}}",
+                    s.pic.state,
+                    json_escape(&s.pic.msg),
+                    s.pic.progress
+                )
+            };
+            req.into_response(200, None, &[("Content-Type", "application/json")])?
+                .write_all(json.as_bytes())?;
+            Ok(())
+        })?;
+    }
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/pic/identify", Method::Post, move |req| -> Result<()> {
+            let (code, body) = queue_job(&shared, PicJob::Identify);
+            req.into_response(code, None, &[("Content-Type", "application/json")])?
+                .write_all(body.as_bytes())?;
+            Ok(())
+        })?;
+    }
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/pic/program", Method::Post, move |mut req| -> Result<()> {
+            let write_eeprom = query_param(req.uri(), "eeprom").is_some_and(|v| v == "1");
+            let len: usize = req.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let (code, body) = if len == 0 || len > MAX_HEX {
+                (413, error_json(&format!("send the .hex file as the request body (max {MAX_HEX} bytes)")))
+            } else {
+                let mut data = vec![0u8; len];
+                let mut got = 0;
+                while got < len {
+                    let n = req.read(&mut data[got..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                match std::str::from_utf8(&data[..got]).map_err(|_| "file is not text".to_string()).and_then(Image::parse) {
+                    Err(e) => (400, error_json(&format!("bad hex file: {e}"))),
+                    Ok(img) => {
+                        drop(data);
+                        queue_job(&shared, PicJob::Program(Box::new(img), Options { write_eeprom }))
+                    }
+                }
+            };
+            req.into_response(code, None, &[("Content-Type", "application/json")])?
+                .write_all(body.as_bytes())?;
+            Ok(())
+        })?;
+    }
+
     Ok(server)
+}
+
+fn queue_job(shared: &SharedRef, job: PicJob) -> (u16, String) {
+    let mut s = shared.lock().unwrap();
+    if s.pic.job.is_some() || s.pic.state == "busy" {
+        return (409, error_json("the programmer is busy"));
+    }
+    s.pic.job = Some(job);
+    s.pic.state = "queued";
+    s.pic.msg = "waiting for the bus".into();
+    s.pic.progress = 0;
+    (202, "{\"ok\":true}".into())
+}
+
+fn error_json(msg: &str) -> String {
+    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg))
+}
+
+fn json_escape(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '"' => vec!['\\', '"'],
+            '\\' => vec!['\\', '\\'],
+            c if (c as u32) < 0x20 => vec![' '],
+            c => vec![c],
+        })
+        .collect()
 }
 
 fn query_param<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
@@ -130,7 +221,7 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  button{flex:1;padding:.7rem;font-size:1rem;border:0;border-radius:.5rem;background:#2a5;color:#fff}
  button.off{background:#444} button.warn{background:#a52}
  #st{font-size:.85rem;color:#aaa} .bad{color:#f66!important}
- details{margin-top:1rem} input[type=range]{width:100%}
+ details{margin-top:1rem} .mono{font-family:monospace;font-size:.85rem} input[type=range]{width:100%}
 </style></head><body>
 <h1>ATU-100 <span id="st">connecting…</span></h1>
 <div class="grid">
@@ -153,6 +244,15 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  <p><label><input type="checkbox" id="sw"> C on output side</label></p>
  <button onclick="cmd('set','&ind='+ind.value+'&cap='+cap.value+'&sw='+(sw.checked?1:0))">Set</button>
 </details>
+<details><summary>PIC firmware</summary>
+ <p><input type="file" id="hexf" accept=".hex"></p>
+ <p><label><input type="checkbox" id="eep"> Also write EEPROM (replaces saved settings)</label></p>
+ <div class="row">
+  <button class="off" onclick="pic('identify')">Read chip ID</button>
+  <button class="warn" onclick="program()">Program PIC</button>
+ </div>
+ <p id="pst" class="mono">–</p>
+</details>
 <script>
 let S={};
 const $=id=>document.getElementById(id);
@@ -173,6 +273,23 @@ async function poll(){
   $('aut').className=S.auto?'':'off';
  }catch(e){$('st').textContent='no connection';$('st').className='bad';}
 }
-poll();setInterval(poll,1000);
+async function pic(what,body){
+ const r=await fetch('/api/pic/'+what,{method:'POST',body});
+ const j=await r.json(); if(!j.ok){$('pst').textContent=j.error;$('pst').className='bad';return;}
+ picpoll();
+}
+async function program(){
+ const f=hexf.files[0]; if(!f){alert('Choose the .hex file first');return;}
+ if(!confirm('Erase and reprogram the PIC with '+f.name+'?'+(eep.checked?'\nThe EEPROM (saved settings) will be overwritten.':'')))return;
+ pic('program?eeprom='+(eep.checked?1:0),await f.text());
+}
+let pt=null;
+async function picpoll(){
+ const j=await (await fetch('/api/pic/status')).json();
+ $('pst').className=j.state=='error'?'bad':'';
+ $('pst').textContent=j.state+(j.msg?': '+j.msg:'')+(j.state=='busy'?' ('+j.progress+'%)':'');
+ clearTimeout(pt); if(j.state=='busy'||j.state=='queued')pt=setTimeout(picpoll,500);
+}
+poll();setInterval(poll,1000);picpoll();
 </script></body></html>
 "##;

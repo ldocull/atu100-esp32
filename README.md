@@ -1,12 +1,12 @@
 # ATU100-ESP32
 
-N7DDC ATU-100 Extended board (PIC16F1938) with Wi-Fi remote control from an
-ESP32-DevKitC-32E. Open `ATU100-ESP32.code-workspace` in VS Code.
+N7DDC ATU-100 Extended board (PIC16F1938) with Wi-Fi remote control and
+in-circuit PIC programming from an ESP32-WROOM-32E interface board. Open `ATU100-ESP32.code-workspace` in VS Code.
 
 | Folder   | What                                                              |
 |----------|-------------------------------------------------------------------|
 | `pic/`   | ATU-100 firmware V3.2 ported from mikroC to MPLAB XC8 v3.00, plus the ESP32 link |
-| `esp32/` | Rust (esp-idf) firmware: I2C slave, Wi-Fi, web page               |
+| `esp32/` | Rust (esp-idf) firmware: I2C slave, Wi-Fi, web page, PIC programmer |
 | `kicad/` | `ESP32_Interface` KiCad 9 project (schematic only so far: 12 V in, 3.3 V buck, ~8.5 V Vpp, ESP32-WROOM-32E with CH340C USB programming, level-shifted PROG-header link that also lets the ESP32 program the PIC), `FacePlates` KiCad 5 panel PCB, `reference/` schematics + manual + N7DDC PCB files, `mechanical/` panel DXF/SVG and STL |
 
 The tuner firmware is based on David Fainitski's (N7DDC)
@@ -35,16 +35,19 @@ The link only runs when an I2C display type is set in EEPROM cell 1
 
 ### Wiring
 
-| ATU-100 display header | ESP32-DevKitC |
-|------------------------|---------------|
-| SDA (RB7)              | GPIO21        |
-| SCL (RB6)              | GPIO22        |
-| GND                    | GND           |
+The interface board (`kicad/ESP32_Interface`) plugs into the ATU-100's
+5-pin PROG header, and the OLED plugs into the board.
 
-**ESP32 pins are not 5 V tolerant.** The PIC only pulls the lines low, so the
-bus voltage is whatever the pull-ups go to. Pull SDA/SCL up to **3.3 V**
-(the PIC reads 3.3 V as high on PORTB), or put a BSS138-style level shifter
-between the boards. Check what your OLED module's pull-ups connect to.
+| PROG header      | ESP32-WROOM-32E                          |
+|------------------|------------------------------------------|
+| DAT / SDA (RB7)  | GPIO21, via BSS138 level shifter         |
+| CLK / SCL (RB6)  | GPIO22, via BSS138 level shifter         |
+| MCLR             | GPIO25 switches ~8.5 V Vpp on, GPIO26 pulls it low |
+| +5V, GND         | +5V powers only the PIC-side pull-ups     |
+
+GPIO27 disconnects the OLED while the PIC is being programmed; GPIO2 is a
+status LED (on while programming). ESP32 pins are not 5 V tolerant, so
+don't wire them straight to the header.
 
 ## PIC firmware (`pic/`)
 
@@ -70,3 +73,20 @@ then `espup install --targets esp32`.
 
 Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
 `?c=bypass&on=0|1`, `?c=auto&on=0|1`, `?c=set&ind=0-127&cap=0-127&sw=0|1`.
+
+### Programming the PIC from the ESP32
+
+Open the web page, expand **PIC firmware**, pick `pic/build/ATU100-ESP32.hex`
+and press **Program PIC**. The ESP32 stops the I2C link, puts ~8.5 V on MCLR,
+and checks the device ID; it refuses anything that isn't a PIC16F1938. It
+then erases and writes flash, verifies it, and writes the config words last.
+It keeps the EEPROM (your settings) unless **Also write EEPROM** is ticked.
+Then it resets the PIC, which boots the new firmware. It needs the 12 V
+supply. **Read chip ID** checks the wiring without changing anything.
+
+From a PC without the page:
+
+```powershell
+curl.exe -X POST --data-binary "@pic/build/ATU100-ESP32.hex" "http://atu100/api/pic/program?eeprom=0"
+curl.exe http://atu100/api/pic/status
+```

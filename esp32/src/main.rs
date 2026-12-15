@@ -1,14 +1,16 @@
-//! ATU-100 remote control on an ESP32-DevKitC-32E.
+//! ATU-100 remote control on the ESP32-WROOM-32E interface board
+//! (kicad/ESP32_Interface).
 //!
-//! - I2C slave at 0x42 on the tuner's display bus (GPIO21 SDA, GPIO22 SCL):
-//!   receives status from the PIC16F1938 and hands it commands.
-//! - Wi-Fi + web page at http://<ip>/ with JSON at /api/status and
-//!   commands at POST /api/cmd?c=tune|reset|bypass|auto|wake|set...
-//!
-//! WIRING: the PIC is a 5 V part and drives the bus open-drain, so the bus
-//! voltage is set by the pull-ups. ESP32 pins are NOT 5 V tolerant: pull
-//! SDA/SCL up to 3.3 V, or use a level shifter (e.g. BSS138 module).
+//! - I2C slave at 0x42 on the tuner's display bus (GPIO21 SDA, GPIO22 SCL,
+//!   behind BSS138 level shifters): receives status from the PIC16F1938
+//!   and hands it commands.
+//! - The same two lines are the PIC's ICSPDAT/ICSPCLK: the ESP32 can
+//!   reprogram the PIC (GPIO25 VPP_EN, GPIO26 MCLR_RST, GPIO27 OLED_ISO).
+//! - Wi-Fi + web page at http://<ip>/ with JSON at /api/status, commands at
+//!   POST /api/cmd?c=..., and PIC programming at /api/pic/*.
 
+mod hex;
+mod icsp;
 mod link;
 mod web;
 
@@ -18,7 +20,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::handle::RawHandle;
-use esp_idf_svc::hal::i2c::{I2cSlaveConfig, I2cSlaveDriver};
+use esp_idf_svc::hal::gpio::{AnyIOPin, AnyOutputPin, IOPin, Output, OutputPin, PinDriver};
+use esp_idf_svc::hal::i2c::{I2cSlaveConfig, I2cSlaveDriver, I2C0};
 use esp_idf_svc::hal::prelude::*;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::wifi::{
@@ -26,6 +29,7 @@ use esp_idf_svc::wifi::{
 };
 use log::{info, warn};
 
+use icsp::{Control, Icsp};
 use link::{Outbox, Status};
 
 #[toml_cfg::toml_config]
@@ -43,6 +47,30 @@ pub struct Shared {
     pub status: Option<Status>,
     pub last_rx: Option<Instant>,
     pub outbox: Outbox,
+    pub pic: PicState,
+}
+
+pub enum PicJob {
+    Identify,
+    Program(Box<hex::Image>, icsp::Options),
+}
+
+/// PIC programmer state, as shown at /api/pic/status.
+pub struct PicState {
+    pub job: Option<PicJob>,
+    /// idle | queued | busy | ok | error
+    pub state: &'static str,
+    pub msg: String,
+    pub progress: u8,
+}
+
+/// Everything on the PROG header, owned by the link task.
+struct Bus {
+    i2c: I2C0,
+    sda: AnyIOPin,
+    scl: AnyIOPin,
+    ctl: Control,
+    led: PinDriver<'static, AnyOutputPin, Output>,
 }
 
 pub type SharedRef = Arc<Mutex<Shared>>;
@@ -59,21 +87,25 @@ fn main() -> Result<()> {
         status: None,
         last_rx: None,
         outbox: Outbox::new(),
+        pic: PicState { job: None, state: "idle", msg: String::new(), progress: 0 },
     }));
 
-    // ---- I2C slave task
-    let i2c_cfg = I2cSlaveConfig::new()
-        .rx_buffer_length(256)
-        .tx_buffer_length(64)
-        .sda_enable_pullup(false)   // bus pull-ups are on the display module
-        .scl_enable_pullup(false);
-    let slave = I2cSlaveDriver::new(p.i2c0, p.pins.gpio21, p.pins.gpio22, link::I2C_ADDR, &i2c_cfg)?;
+    // ---- PROG header: control outputs first, in their safe state
+    let mut ctl = Control {
+        vpp_en: PinDriver::output(p.pins.gpio25.downgrade_output())?,
+        mclr_rst: PinDriver::output(p.pins.gpio26.downgrade_output())?,
+        oled_iso: PinDriver::output(p.pins.gpio27.downgrade_output())?,
+    };
+    ctl.idle();
+    let mut led = PinDriver::output(p.pins.gpio2.downgrade_output())?;
+    led.set_low()?;
+    let bus = Bus { i2c: p.i2c0, sda: p.pins.gpio21.downgrade(), scl: p.pins.gpio22.downgrade(), ctl, led };
     {
         let shared = shared.clone();
         std::thread::Builder::new()
-            .name("i2c-link".into())
-            .stack_size(6 * 1024)
-            .spawn(move || i2c_task(slave, shared))?;
+            .name("pic-link".into())
+            .stack_size(8 * 1024)
+            .spawn(move || link_task(bus, shared))?;
     }
 
     // ---- Wi-Fi
@@ -128,7 +160,27 @@ fn main() -> Result<()> {
     }
 }
 
-fn i2c_task(mut slave: I2cSlaveDriver<'static>, shared: SharedRef) {
+fn link_task(mut bus: Bus, shared: SharedRef) {
+    loop {
+        if let Err(e) = run_i2c(&mut bus, &shared) {
+            warn!("I2C slave error: {e}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let job = shared.lock().unwrap().pic.job.take();
+        if let Some(job) = job {
+            run_job(&mut bus, &shared, job);
+        }
+    }
+}
+
+/// Serve the PIC as an I2C slave until a programmer job is queued.
+fn run_i2c(bus: &mut Bus, shared: &SharedRef) -> Result<()> {
+    let i2c_cfg = I2cSlaveConfig::new()
+        .rx_buffer_length(256)
+        .tx_buffer_length(64)
+        .sda_enable_pullup(false) // pull-ups are on the board
+        .scl_enable_pullup(false);
+    let mut slave = I2cSlaveDriver::new(&mut bus.i2c, &mut bus.sda, &mut bus.scl, link::I2C_ADDR, &i2c_cfg)?;
     let mut buf: Vec<u8> = Vec::with_capacity(128);
     let mut chunk = [0u8; 32];
 
@@ -137,6 +189,9 @@ fn i2c_task(mut slave: I2cSlaveDriver<'static>, shared: SharedRef) {
     let _ = slave.write(&first, 10);
 
     loop {
+        if shared.lock().unwrap().pic.job.is_some() {
+            return Ok(()); // dropping the driver frees the pins for ICSP
+        }
         match slave.read(&mut chunk, 10) {
             Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
             _ => continue,
@@ -158,6 +213,58 @@ fn i2c_task(mut slave: I2cSlaveDriver<'static>, shared: SharedRef) {
         }
         if let Err(e) = slave.write(&frame, 10) {
             warn!("I2C slave write failed: {e}");
+        }
+    }
+}
+
+fn set_pic(shared: &SharedRef, state: &'static str, msg: String, progress: u8) {
+    let mut s = shared.lock().unwrap();
+    s.pic.state = state;
+    s.pic.msg = msg;
+    s.pic.progress = progress;
+}
+
+fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
+    set_pic(shared, "busy", "entering program mode".into(), 0);
+    let _ = bus.led.set_high();
+    let result = (|| -> Result<String> {
+        let mut p = Icsp::enter(&mut bus.sda, &mut bus.scl, &mut bus.ctl)?;
+        match job {
+            PicJob::Identify => {
+                let (id, cfg) = p.read_config_space();
+                let what = if id & 0x3FE0 == icsp::DEVID_PIC16F1938 {
+                    format!("PIC16F1938 rev {}", id & 0x1F)
+                } else {
+                    format!("unexpected device ID 0x{id:04X}")
+                };
+                Ok(format!("{what}, CONFIG1 0x{:04X}, CONFIG2 0x{:04X}", cfg[0], cfg[1]))
+            }
+            PicJob::Program(img, opt) => {
+                let sh = shared.clone();
+                let mut cb = move |m: &str, pc: u8| set_pic(&sh, "busy", m.into(), pc);
+                p.program(&img, &opt, &mut cb)?;
+                Ok(format!(
+                    "programmed and verified{}",
+                    if opt.write_eeprom { " (EEPROM written)" } else { " (EEPROM kept)" }
+                ))
+            }
+        }
+        // `p` drops here: Vpp off, PIC reset and released
+    })();
+    let _ = bus.led.set_low();
+    {
+        let mut s = shared.lock().unwrap();
+        s.status = None; // the PIC was reset; wait for fresh status
+        s.last_rx = None;
+    }
+    match result {
+        Ok(msg) => {
+            info!("PIC: {msg}");
+            set_pic(shared, "ok", msg, 100);
+        }
+        Err(e) => {
+            warn!("PIC programmer: {e}");
+            set_pic(shared, "error", e.to_string(), 0);
         }
     }
 }
