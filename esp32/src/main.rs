@@ -276,6 +276,12 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
     let _ = slave.write(&first, 10);
 
     loop {
+        let led_on = {
+            let s = shared.lock().unwrap();
+            heartbeat(boot.elapsed(), s.wifi.mode == "client" && s.wifi.ip.is_some(), s.online())
+        };
+        let _ = if led_on { bus.led.set_high() } else { bus.led.set_low() };
+
         if last_check.elapsed() > Duration::from_millis(500) {
             last_check = Instant::now();
             let mut s = shared.lock().unwrap();
@@ -321,6 +327,23 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
         if let Err(e) = slave.write(&frame, 10) {
             warn!("I2C slave write failed: {e}");
         }
+    }
+}
+
+/// Status LED (GPIO2, D4 "STATUS" on the interface board) pattern:
+/// - one short blink a second: Wi-Fi joined, tuner talking
+/// - two short blinks every 2 s: Wi-Fi joined, tuner not talking
+/// - fast even blinking (4 per second): no Wi-Fi network (setup access point, or still connecting)
+/// - steady on: programming the PIC (set in run_job)
+fn heartbeat(t: Duration, wifi_ok: bool, tuner: bool) -> bool {
+    let ms = t.as_millis() as u64;
+    match (wifi_ok, tuner) {
+        (true, true) => ms % 1000 < 80,
+        (true, false) => {
+            let p = ms % 2000;
+            p < 80 || (200..280).contains(&p)
+        }
+        (false, _) => ms % 250 < 125,
     }
 }
 
