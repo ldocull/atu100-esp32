@@ -36,15 +36,18 @@ use icsp::{Control, Icsp};
 use link::{Outbox, Status};
 use wifi::WifiInfo;
 
-#[toml_cfg::toml_config]
+/// Build-time settings from cfg.toml, passed in by build.rs.
 pub struct Config {
-    #[default("")]
     wifi_ssid: &'static str,
-    #[default("")]
     wifi_psk: &'static str,
-    #[default("atu100")]
     hostname: &'static str,
 }
+
+pub const CONFIG: Config = Config {
+    wifi_ssid: env!("ATU_CFG_WIFI_SSID"),
+    wifi_psk: env!("ATU_CFG_WIFI_PSK"),
+    hostname: env!("ATU_CFG_HOSTNAME"),
+};
 
 /// The PIC is "online" if a status frame arrived within this time.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(3);

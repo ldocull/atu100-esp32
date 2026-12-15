@@ -23,7 +23,6 @@ experimental = ["esp-idf-svc/experimental"]
 log = "0.4"
 anyhow = "1"
 esp-idf-svc = "0.51"
-toml-cfg = "0.2"
 
 [build-dependencies]
 embuild = "0.33"
