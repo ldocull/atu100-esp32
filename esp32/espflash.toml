@@ -1,3 +1,6 @@
 # Read by espflash (cargo run / espflash flash) when run from this folder.
 [idf_format_args]
 partition_table = "partitions.csv"
+
+[flash]
+size = "4MB"

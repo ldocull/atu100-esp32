@@ -233,7 +233,11 @@ USB. End users never open the box.
   the bootloader rolls back to the old one.
 - PIC: already handled. The update file carries the PIC hex too, which goes
   into `pichex`, and the existing automatic update programs the tuner.
-- **The partition table has to change first, and that needs USB once.**
-  Today's table has a single 1.75 MB `factory` app. The OTA layout (two
-  app slots, needing the 4 MB flash of the DevKitC-32D/E) must be flashed
-  before a box is closed up, even if the OTA code itself comes later.
+- **Flash layout:** done. `esp32/partitions.csv` now has two 1.75 MB app
+  slots (`ota_0` boots first), `otadata`, `pichex` at its old address and a
+  384 KB `tunemem` reserve for the tuning memory; it needs the 4 MB flash of
+  the DevKitC-32D/E. Moving a module from the old one-slot table takes one
+  USB flash that also clears `nvs` and `otadata`:
+  `espflash flash --port COMx --erase-parts nvs,otadata <elf>` (Wi-Fi saved
+  through the web page is lost; `cfg.toml`'s network still works). The log
+  shows `running from app slot ota_0` at boot.

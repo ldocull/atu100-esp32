@@ -141,6 +141,7 @@ pub type SharedRef = Arc<Mutex<Shared>>;
 fn main() -> Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
+    log_running_slot();
 
     let p = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;
@@ -518,4 +519,18 @@ fn draw_blank_hint(bus: &mut Bus, shared: &SharedRef, d: oled::DisplaySettings) 
         warn!("OLED: {e}");
     }
     let _ = bus.ctl.mclr_rst.set_low();
+}
+
+/// Logs which app slot is running (ota_0 / ota_1, see partitions.csv).
+fn log_running_slot() {
+    use esp_idf_svc::sys;
+    unsafe {
+        let p = sys::esp_ota_get_running_partition();
+        if p.is_null() {
+            log::warn!("running partition unknown");
+            return;
+        }
+        let label = std::ffi::CStr::from_ptr((*p).label.as_ptr()).to_string_lossy();
+        log::info!("running from app slot {label} at {:#x}", (*p).address);
+    }
 }

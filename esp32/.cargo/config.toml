@@ -18,3 +18,7 @@ ESP_IDF_VERSION = "v5.3.2"
 # Keep ESP-IDF and its tools in %USERPROFILE%\.espressif rather than under
 # target\, which avoids Windows path-length problems in the ESP-IDF build.
 ESP_IDF_TOOLS_INSTALL_DIR = "global"
+# esp-idf-sys looks for sdkconfig.defaults beside the target dir's parent,
+# which is D:/ with the short target-dir above, so name it explicitly
+# (relative = this project folder). Without this none of it was applied.
+ESP_IDF_SDKCONFIG_DEFAULTS = { value = "sdkconfig.defaults", relative = true }

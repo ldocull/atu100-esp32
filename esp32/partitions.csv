@@ -1,8 +1,18 @@
-# ESP32 partition table (fits a 2 MB flash; the DevKitC-32E has 4 MB).
-# "pichex" keeps the PIC firmware for automatic updates (src/store.rs);
-# found by its label. espflash 4.7 rejects numeric subtypes, hence "undefined".
-# Name,     Type, SubType, Offset,   Size
-nvs,        data, nvs,     0x9000,   0x6000
-phy_init,   data, phy,     0xf000,   0x1000
-factory,    app,  factory, 0x10000,  0x1C0000
+# ESP32 partition table: OTA layout for 4 MB flash (DevKitC-32D/32E).
+# Two app slots so the firmware can be updated over Wi-Fi: the new image
+# goes into the idle slot, and otadata says which one boots (blank otadata
+# boots ota_0). Changing this table needs a USB flash, so it is laid out
+# for the long run.
+# "pichex" keeps the PIC firmware for automatic updates (src/store.rs),
+# found by its label, at the same offset as in the earlier one-slot table
+# so a stored PIC hex survives the change.
+# "tunemem" is reserved for the tuning memory (docs/tuning-memory.md).
+# espflash 4.7 rejects numeric subtypes, hence "undefined".
+# Name,     Type, SubType,   Offset,   Size
+nvs,        data, nvs,       0x9000,   0x4000
+otadata,    data, ota,       0xd000,   0x2000
+phy_init,   data, phy,       0xf000,   0x1000
+ota_0,      app,  ota_0,     0x10000,  0x1C0000
 pichex,     data, undefined, 0x1D0000, 0x10000
+ota_1,      app,  ota_1,     0x1E0000, 0x1C0000
+tunemem,    data, undefined, 0x3A0000, 0x60000
