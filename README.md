@@ -14,6 +14,13 @@ The tuner firmware is based on David Fainitski's (N7DDC)
 That repository has no licence file, so check with the author before
 publishing this port.
 
+## Build everything
+
+Run `build-all.bat` (or `build-all.bat clean`). It builds the PIC and the
+ESP32 firmware and prints where the outputs are:
+`pic\build\ATU100-ESP32.hex`, and `D:\atu-tgt\xtensa-esp32-espidf\release\atu100-esp32`
+(ELF) plus `D:\atu-tgt\atu100-esp32.bin` for the ESP32.
+
 ## How the PIC and ESP32 talk
 
 The PIC16F1938 has no free pins (the hardware UART pins drive the
