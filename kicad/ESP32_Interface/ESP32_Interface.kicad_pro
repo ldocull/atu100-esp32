@@ -48,11 +48,28 @@
         "silk_text_thickness": 0.1,
         "silk_text_upright": false,
         "zones": {
-          "min_clearance": 0.5
+          "min_clearance": 0.0
         }
       },
       "diff_pair_dimensions": [],
-      "drc_exclusions": [],
+      "drc_exclusions": [
+        [
+          "courtyards_overlap|71160000|104218743|20b4bb30-f6d5-44f7-98a9-32ecfae0473f|54fb0958-1d69-4dfd-9263-dc8fb3355276",
+          ""
+        ],
+        [
+          "courtyards_overlap|75580000|111183385|20b4bb30-f6d5-44f7-98a9-32ecfae0473f|957bb489-7c3a-4a8b-8c43-55ef1137143b",
+          ""
+        ],
+        [
+          "silk_edge_clearance|63526247|93870000|08518551-af65-4931-ad0d-cd33587f6829|4d5c7826-f017-4401-9dbb-c16efdc2896e",
+          ""
+        ],
+        [
+          "silk_edge_clearance|63536614|111870000|08518551-af65-4931-ad0d-cd33587f6829|e059a088-62eb-4b19-8efd-dc0687cbbfef",
+          ""
+        ]
+      ],
       "meta": {
         "version": 2
       },
@@ -558,10 +575,10 @@
       "gencad": "",
       "idf": "",
       "netlist": "",
-      "plot": "",
-      "pos_files": "",
+      "plot": "Gerbers/",
+      "pos_files": "Gerbers/",
       "specctra_dsn": "",
-      "step": "",
+      "step": "ESP32_Interface.step",
       "svg": "",
       "vrml": ""
     },
