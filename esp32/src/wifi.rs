@@ -98,6 +98,22 @@ fn ap_cfg() -> AccessPointConfiguration {
     }
 }
 
+const JOIN_TRIES: u32 = 8;
+const JOIN_WAIT: Duration = Duration::from_secs(5);
+
+/// Starts one association and waits up to `limit` for it to complete.
+fn try_join(wifi: &mut BlockingWifi<EspWifi<'static>>, limit: Duration) -> Result<bool> {
+    wifi.wifi_mut().connect()?;
+    let t = std::time::Instant::now();
+    while t.elapsed() < limit {
+        if wifi.is_connected()? {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(false)
+}
+
 /// Bring Wi-Fi up. Returns the mode it ended in.
 pub fn start(wifi: &mut BlockingWifi<EspWifi<'static>>, creds: Option<&Creds>) -> Result<WifiInfo> {
     let Some(c) = creds else {
@@ -109,19 +125,24 @@ pub fn start(wifi: &mut BlockingWifi<EspWifi<'static>>, creds: Option<&Creds>) -
         esp_idf_svc::sys::esp_netif_set_hostname(wifi.wifi().sta_netif().handle(), host.as_ptr())
     })?;
     wifi.start()?;
-    for attempt in 1..=3 {
-        match wifi.connect() {
-            Ok(()) => {
+    // Short tries with quick retries rather than one long blocking connect:
+    // after a reset the router may still hold the old (PMF-protected)
+    // association and refuse the first try "temporarily" with a comeback
+    // time of about 0.4 s. ESP-IDF gives up on that at once, and a blocking
+    // connect would then sit out its whole 15 s timeout.
+    for attempt in 1..=JOIN_TRIES {
+        match try_join(wifi, JOIN_WAIT) {
+            Ok(true) => {
                 wifi.wait_netif_up()?;
                 let ip = wifi.wifi().sta_netif().get_ip_info()?.ip;
-                info!("Wi-Fi connected to '{}': http://{ip}/", c.ssid);
+                info!("Wi-Fi connected to '{}' (try {attempt}): http://{ip}/", c.ssid);
                 return Ok(WifiInfo { mode: "client", ssid: c.ssid.clone(), ip: Some(ip), saved: c.saved });
             }
-            Err(e) => {
-                warn!("Wi-Fi connect to '{}' failed ({e}), attempt {attempt}/3", c.ssid);
-                std::thread::sleep(Duration::from_secs(3));
-            }
+            Ok(false) => warn!("Wi-Fi join to '{}' not done in {}s, try {attempt}/{JOIN_TRIES}", c.ssid, JOIN_WAIT.as_secs()),
+            Err(e) => warn!("Wi-Fi join to '{}' failed ({e}), try {attempt}/{JOIN_TRIES}", c.ssid),
         }
+        let _ = wifi.wifi_mut().disconnect();
+        std::thread::sleep(Duration::from_secs(1));
     }
     wifi.stop()?;
     start_setup(wifi, Some(c))
