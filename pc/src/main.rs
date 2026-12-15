@@ -623,7 +623,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: viewport
-            .with_title("ATU-100 Panel")
+            .with_title("WR9R ESP32-ATU100")
             .with_inner_size([760.0, 520.0])
             .with_min_inner_size([560.0, 400.0]),
         ..Default::default()
