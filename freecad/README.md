@@ -4,25 +4,37 @@ A 3D-printable box for one tuner: the N7DDC ATU-100 EXT 7x7 board (as sold
 assembled), the ESP32 interface board, a 0.96" SSD1306 OLED and three
 panel buttons.
 
-- `atu100_enclosure.py`: the whole design as a parametric FreeCAD script.
-  Every dimension is a named value at the top.
-- `out/`: what it builds:
-  - `atu100_enclosure.FCStd`: base, lid, shield plate, OLED, the ATU board
-    (board plus a box for its parts' height) and the interface board (from
-    `kicad/ESP32_Interface/ESP32_Interface.step`), placed for a fit check;
-  - `base.stl`, `lid.stl`: ready for Bambu Studio (lid already flipped,
-    outside face down).
-  - `atu100_enclosure.step` (git-ignored, 11 MB) is also written.
+- `out/atu100_case.FCStd`: **the design.** A FreeCAD Part Design model:
+  - **Params** (spreadsheet): every dimension by name, with notes. Values
+    marked (measure) come from datasheets, not your parts.
+  - **Base**, **Lid** (bodies): feature trees of sketches, pads and pockets.
+    Sketch dimensions are bound to Params.
+  - **Label…** (ShapeStrings inside the bodies): the engraved text.
+  - **Reference** (group): the ATU board (board plus a box for its parts'
+    height), the interface board (from
+    `kicad/ESP32_Interface/ESP32_Interface.step`), the OLED and the shield
+    plate, all positioned from Params, for a fit check. Not for printing.
+- `out/base.stl`, `out/lid.stl`: as first generated, ready for the slicer
+  (lid already outside face down). Re-export after editing.
+- `make_partdesign.py`: generates the model from scratch. Not needed for
+  editing; it refuses to overwrite an existing `atu100_case.FCStd`, so
+  delete that file first if you ever want to start over.
 
-Rebuild after changing a value:
+## Editing in FreeCAD
 
-```powershell
-& "C:\Program Files\FreeCAD 26.3\bin\FreeCADCmd.exe" freecad\atu100_enclosure.py
-```
-
-or in FreeCAD: Macro > Macros... > `atu100_enclosure.py` > Execute (that
-also colours the parts and makes the lid see-through). The script prints any
-overlap between the boards and the box: all should be 0.
+- **Change a dimension:** open Params, change the value in column B,
+  Recompute (Ctrl+R). Positions are measured from the inside of the left
+  wall (looking at the front panel); heights from the floor's top face.
+- **Edit a sketch:** double-click it (e.g. Base > SkFrontPanel). Dimensions
+  bound to Params show f(x); to set one by hand, right-click it > Expression
+  and clear it, or edit the Params value instead. Add new holes as circles
+  in the same sketch and dimension them; the pocket picks them up.
+- **Text:** select a Label object, change String (or Size) in the property
+  view.
+- **Check the fit:** show the Reference group, hide the Lid. Raise
+  `ATU_PARTS_H` to your measured value to see the clearance.
+- **Export:** select Base > File > Export > STL (Mesh); same for Lid, and
+  turn the lid over in the slicer.
 
 ## Layout
 
@@ -61,18 +73,19 @@ Buttons are active low to ground; the ATU board already has the pull-ups.
 
 ## Measure before printing
 
-These come from datasheets or typical parts, not from yours:
+These come from datasheets or typical parts, not from yours (names are
+Params aliases):
 
 - `ATU_PARTS_H` (22 mm): tallest part on the assembled ATU board above its
   top face. The box is 34 mm inside; more than about 25 mm needs `IN_H`
   raised.
-- OLED module: `OLED_PCB`, `OLED_HOLE_PITCH`, `OLED_WINDOW_DZ` (where the
+- OLED module: `OLED_PITCH_X`, `OLED_PITCH_Z`, `OLED_WIN_DZ` (where the
   lit area sits on the module); modules differ by a millimetre or two.
 - `BUTTON_D` (7.2 mm for common 7 mm momentary buttons; 12.2 for 12 mm).
-  Check the buttons' depth behind the panel against the ATU board's parts.
-- `DC_JACK_D` (8 mm; many panel jacks need 11-12 mm).
+  Check the buttons' depth behind the panel against `FRONT_ZONE` (20 mm).
+- `DC_D` (8 mm; many panel jacks need 11-12 mm).
 - Where the RF in/out and PROG pads are on your ATU board, to choose which
-  SO-239 is TX and which is ANT (`SO239_LABELS`).
+  SO-239 is TX and which is ANT (swap the LabelTX / LabelANT strings).
 
 ## Printing
 
