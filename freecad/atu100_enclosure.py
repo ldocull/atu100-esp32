@@ -13,11 +13,12 @@
 #                           outside face down)
 #   atu100_enclosure.step   everything, for editing elsewhere
 #
-# Layout (looking at the front panel): ATU board on the left, shield, ESP32
-# interface board on the right turned so the DevKitC antenna end is against
-# the right end wall. Front: OLED + 3 buttons. Rear: TX and ANT SO-239s,
-# ground stud. Right end: DC jack. Lid: four screws into the end walls,
-# vent slots over the RF board.
+# Layout (X across the front panel, Y front to back): the ESP32 interface
+# board sits behind the front panel, parallel to the ATU board at the rear,
+# with a shield plate between them. The DevKitC antenna end faces the right
+# side wall. Front: OLED + 3 buttons, with room behind them for the button
+# bodies. Rear: TX and ANT SO-239s with the DC jack and ground stud between.
+# Lid: four screws into the side walls, vent slots over the RF board.
 #
 # MEASURE BEFORE PRINTING the values marked (measure): they come from
 # datasheets and typical modules, not from your parts.
@@ -52,11 +53,12 @@ STANDOFF_D = 7.0
 SCREW_HOLE = 2.6      # M3 self-tapping into plastic (4.0 for heat-set inserts)
 
 # Interior
-END_MARGIN = 9.0      # room at the ends for the lid-screw bosses
-GAP = 14.0            # between the boards, holds the shield rails
-SIDE_MARGIN = 3.0
-IN_L = END_MARGIN + ATU_L + GAP + IF_L + IF_OVERHANG + END_MARGIN
-IN_W = max(ATU_W, IF_W) + 2 * SIDE_MARGIN
+END_MARGIN = 9.0      # left/right: room for the lid-screw bosses
+FRONT_ZONE = 20.0     # behind the front panel, for button bodies and the OLED
+GAP = 12.0            # between the boards, holds the shield rails
+REAR_MARGIN = 4.0
+IN_L = END_MARGIN + ATU_L + END_MARGIN                              # X, across
+IN_W = FRONT_ZONE + IF_W + GAP + ATU_W + REAR_MARGIN                # Y, front to back
 IN_H = 34.0           # floor top to lid underside; >= STANDOFF_H + 1.6 + ATU_PARTS_H + 3
 
 OUT_L, OUT_W, OUT_H = IN_L + 2 * WALL, IN_W + 2 * WALL, FLOOR + IN_H
@@ -65,8 +67,8 @@ OUT_L, OUT_W, OUT_H = IN_L + 2 * WALL, IN_W + 2 * WALL, FLOOR + IN_H
 LIP_H, LIP_T = 4.0, 1.6
 LID_SCREW = 3.4       # clearance for M3
 BOSS_D = 7.0
-BOSS_Y = [12.0, IN_W - 12.0]   # along each end wall, from the interior front
-BOSS_INSET = BOSS_D / 2 - 1.0  # boss centre in from the end wall's inner face
+BOSS_Y = [10.0, IN_W - 10.0]   # along each side wall, from the interior front
+BOSS_INSET = BOSS_D / 2 - 1.0  # boss centre in from the side wall's inner face
 
 # Shield plate (aluminium or copper, cut by hand)
 SHIELD_T = 1.0
@@ -80,26 +82,25 @@ OLED_HOLE_D = 1.8     # M2 self-tapping
 OLED_GLASS_T = 1.6    # glass + tape: the post height so the glass sits on the wall
 OLED_WINDOW = (25.0, 14.0)     # active area 21.7 x 10.9, plus margin
 OLED_WINDOW_DZ = 1.0  # (measure) active-area centre above the PCB centre
-OLED_X = END_MARGIN + 32.0     # from the interior left
+OLED_X = 28.0         # from the interior left
 PANEL_Z = 15.0        # height of the OLED/button centre line above the floor top
 
 BUTTON_D = 7.2        # (measure) 7 mm round momentary buttons; 12.2 for 12 mm ones
-BUTTON_X = [END_MARGIN + 70.0, END_MARGIN + 88.0, END_MARGIN + 106.0]
+BUTTON_X = [70.0, 92.0, 114.0]
 BUTTON_LABELS = ["TUNE", "BYP", "AUTO"]
 
 # Rear panel
 SO239_HOLE = 16.0     # 5/8" for the body
 SO239_SCREW_PITCH = 18.3
 SO239_SCREW_D = 3.2
-SO239_X = [END_MARGIN + 28.0, END_MARGIN + 92.0]
+SO239_X = [25.0, 113.0]
 SO239_LABELS = ["TX", "ANT"]
 SO239_Z = 17.0        # above the floor top; the 25.4 mm flange must fit
 GND_STUD_D = 5.0
-GND_STUD_X = END_MARGIN + 60.0
+GND_STUD_X = 90.0
 
-# Right end wall
 DC_JACK_D = 8.0       # (measure) panel-mount 5.5x2.1 jack; many need 11-12 mm
-DC_JACK_Y = 30.0      # from the interior front
+DC_JACK_X = 62.0      # between the SO-239s
 DC_JACK_Z = 17.0
 
 LABEL_FONT = "C:/Windows/Fonts/arialbd.ttf"
@@ -118,10 +119,11 @@ def cyl(x, y, z, d, h, axis=V(0, 0, 1)):
 IX, IY, IZ = WALL, WALL, FLOOR
 
 ATU_X0 = IX + END_MARGIN
-ATU_Y0 = IY + (IN_W - ATU_W) / 2
-IF_X0 = ATU_X0 + ATU_L + GAP          # interface board's left edge (after turning it)
-IF_Y0 = IY + (IN_W - IF_W) / 2
-SHIELD_X = ATU_X0 + ATU_L + GAP / 2   # shield plate centre plane
+ATU_Y0 = IY + IN_W - REAR_MARGIN - ATU_W
+IF_X0 = IX + IN_L - END_MARGIN - IF_L - IF_OVERHANG   # interface board's left edge (after turning it)
+IF_Y0 = IY + FRONT_ZONE
+SHIELD_Y = IF_Y0 + IF_W + GAP / 2      # shield plate centre plane
+NOTCH_X = IF_X0 + 5.0                  # over J1/J2, where the cables cross
 
 def if_to_box(kx, ky):
     """KiCad interface-board point to box XY, board turned 180 degrees."""
@@ -184,12 +186,12 @@ def make_base():
     for x in (IX + BOSS_INSET, IX + IN_L - BOSS_INSET):
         for by in BOSS_Y:
             adds.append(cyl(x, IY + by, IZ - 0.1, BOSS_D, IN_H + 0.1))
-    # shield rails: front, rear and floor, one pair each side of the plate
+    # shield rails: both side walls and the floor, one pair each side of the plate
     for side in (-1, 1):
-        rx = SHIELD_X + side * (SHIELD_T / 2 + CLEAR / 2) + (0 if side > 0 else -RAIL_T)
-        adds.append(box(rx, IY - 0.1, IZ - 0.1, RAIL_T, RAIL_DEPTH + 0.1, IN_H + 0.1))
-        adds.append(box(rx, IY + IN_W - RAIL_DEPTH, IZ - 0.1, RAIL_T, RAIL_DEPTH + 0.1, IN_H + 0.1))
-        adds.append(box(rx, IY, IZ - 0.1, RAIL_T, IN_W, 2.0))
+        ry = SHIELD_Y + side * (SHIELD_T / 2 + CLEAR / 2) + (0 if side > 0 else -RAIL_T)
+        adds.append(box(IX - 0.1, ry, IZ - 0.1, RAIL_DEPTH + 0.1, RAIL_T, IN_H + 0.1))
+        adds.append(box(IX + IN_L - RAIL_DEPTH, ry, IZ - 0.1, RAIL_DEPTH + 0.1, RAIL_T, IN_H + 0.1))
+        adds.append(box(IX, ry, IZ - 0.1, IN_L, RAIL_T, 2.0))
     # OLED posts on the inside of the front wall
     oled_cx, oled_cz = IX + OLED_X, IZ + PANEL_Z
     for sx in (-1, 1):
@@ -230,8 +232,8 @@ def make_base():
                 cuts.append(cyl(cx + dx * SO239_SCREW_PITCH / 2, OUT_W - WALL - 0.1, cz + dz * SO239_SCREW_PITCH / 2,
                                 SO239_SCREW_D, WALL + 0.2, V(0, 1, 0)))
     cuts.append(cyl(IX + GND_STUD_X, OUT_W - WALL - 0.1, IZ + SO239_Z, GND_STUD_D, WALL + 0.2, V(0, 1, 0)))
-    # right end: DC jack
-    cuts.append(cyl(OUT_L - WALL - 0.1, IY + DC_JACK_Y, IZ + DC_JACK_Z, DC_JACK_D, WALL + 0.2, V(1, 0, 0)))
+    # rear: DC jack
+    cuts.append(cyl(IX + DC_JACK_X, OUT_W - WALL - 0.1, IZ + DC_JACK_Z, DC_JACK_D, WALL + 0.2, V(0, 1, 0)))
 
     # labels
     for bx, lab in zip(BUTTON_X, BUTTON_LABELS):
@@ -242,9 +244,10 @@ def make_base():
         t = label_on_rear(lab, IX + sx, IZ + SO239_Z - 15.0)
         if t:
             cuts.append(t)
-    t = label_on_rear("GND", IX + GND_STUD_X, IZ + SO239_Z + 7.0)
-    if t:
-        cuts.append(t)
+    for lab, x in (("GND", GND_STUD_X), ("12V", DC_JACK_X)):
+        t = label_on_rear(lab, IX + x, IZ + SO239_Z - 15.0)
+        if t:
+            cuts.append(t)
 
     for c in cuts:
         base = base.cut(c)
@@ -262,7 +265,7 @@ def make_lid():
     for x in (IX + BOSS_INSET, IX + IN_L - BOSS_INSET):
         for by in BOSS_Y:
             lip = lip.cut(cyl(x, IY + by, OUT_H - LIP_H - 1, BOSS_D + 2 * CLEAR + 0.4, LIP_H + 2))
-    lip = lip.cut(box(SHIELD_X - 4.0, IY - 1, OUT_H - LIP_H - 1, 8.0, IN_W + 2, LIP_H + 2))
+    lip = lip.cut(box(IX - 1, SHIELD_Y - 4.0, OUT_H - LIP_H - 1, IN_L + 2, 8.0, LIP_H + 2))
     lid = lid.fuse(lip)
     # screw holes
     for x in (IX + BOSS_INSET, IX + IN_L - BOSS_INSET):
@@ -270,10 +273,10 @@ def make_lid():
             lid = lid.cut(cyl(x, IY + by, OUT_H - 1, LID_SCREW, LID_T + 2))
             lid = lid.cut(Part.makeCone(LID_SCREW / 2, 3.3, 1.7, V(x, IY + by, OUT_H + LID_T - 1.69)))
     # vent slots over the RF board
-    slot_l, slot_w, pitch = 40.0, 2.5, 6.0
+    slot_l, slot_w, pitch = 45.0, 2.5, 6.0
     n = int((ATU_W - 10) // pitch)
     for col in range(2):
-        x0 = ATU_X0 + 12 + col * (slot_l + 16)
+        x0 = ATU_X0 + 10 + col * (slot_l + 10)
         for i in range(n):
             y0 = ATU_Y0 + 5 + i * pitch
             lid = lid.cut(box(x0, y0, OUT_H - 1, slot_l, slot_w, LID_T + 2))
@@ -281,17 +284,16 @@ def make_lid():
     t = text_solid(TITLE, 6.0, ENGRAVE + 0.1)
     if t:
         bb = t.BoundBox
-        t.translate(V(IF_X0 + IF_L / 2 - bb.Center.x, IY + IN_W / 2 - bb.Center.y, OUT_H + LID_T - ENGRAVE))
+        t.translate(V(IX + IN_L / 2 - bb.Center.x, IF_Y0 + IF_W / 2 - bb.Center.y, OUT_H + LID_T - ENGRAVE))
         lid = lid.cut(t)
     return lid.removeSplitter()
 
 # ----------------------------------------------------------------- shield and boards (fit check)
 def make_shield():
     h = IN_H - 1.0
-    w = IN_W + 2 * 0  # rails sit inside the walls' interior faces
-    p = box(SHIELD_X - SHIELD_T / 2, IY + 0.2, IZ + 0.2, SHIELD_T, IN_W - 0.4, h)
+    p = box(IX + 0.2, SHIELD_Y - SHIELD_T / 2, IZ + 0.2, IN_L - 0.4, SHIELD_T, h)
     nl, nh = SHIELD_NOTCH
-    p = p.cut(box(SHIELD_X - 1, IY + IN_W / 2 - nl / 2, IZ + 0.2 + h - nh, 2, nl, nh + 1))
+    p = p.cut(box(NOTCH_X - nl / 2, SHIELD_Y - 1, IZ + 0.2 + h - nh, nl, 2, nh + 1))
     return p
 
 def make_atu_dummy():
@@ -376,7 +378,7 @@ def main():
     if "ESP32_Interface" in objs and "ShieldPlate" in objs:
         report.append(f"ESP32_Interface x ShieldPlate: overlap {objs['ESP32_Interface'].Shape.common(objs['ShieldPlate'].Shape).Volume:.1f} mm3")
     print(f"outside {OUT_L:.1f} x {OUT_W:.1f} x {OUT_H + LID_T:.1f} mm (L x W x H with lid)")
-    print(f"shield plate {IN_W - 0.4:.1f} x {IN_H - 1.0:.1f} x {SHIELD_T} mm, top notch {SHIELD_NOTCH[0]} x {SHIELD_NOTCH[1]}")
+    print(f"shield plate {IN_L - 0.4:.1f} x {IN_H - 1.0:.1f} x {SHIELD_T} mm, top notch {SHIELD_NOTCH[0]} x {SHIELD_NOTCH[1]} centred {NOTCH_X - IX - 0.2:.1f} mm from its left end")
     print("\n".join(report))
     print("written to", out)
 

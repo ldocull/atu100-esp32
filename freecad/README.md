@@ -26,22 +26,24 @@ overlap between the boards and the box: all should be 0.
 
 ## Layout
 
-240 × 81 × 39 mm outside with the lid. Needs a 256 mm bed (Bambu X1/P1/A1,
-not the A1 mini).
+143 × 173 × 39 mm outside with the lid (wide × deep × high). Fits a
+180 mm bed, so any Bambu printer including the A1 mini.
 
-- **Left:** ATU-100 board on four M3 standoffs (6 mm).
-- **Middle:** rails for a metal shield plate, 75.6 × 33 × 1 mm aluminium or
-  copper, with a 24 × 10 mm notch at the top for the PROG and OLED cables.
-  Ground it to the ATU board's ground (a solder tab or a screw lug).
-- **Right:** the interface board, turned so the DevKitC's antenna end faces
-  the right end wall (plastic, so Wi-Fi gets out) and J1/J2 face the
-  shield, close to the cables. Its USB port faces inward: lid off to reflash
-  over USB.
-- **Front:** OLED window, TUNE / BYP / AUTO buttons (7 mm holes, labelled).
-- **Rear:** TX and ANT SO-239s (16 mm hole, 4 screws on 18.3 mm), GND stud.
-- **Right end:** DC jack (8 mm hole).
-- **Lid:** four M3 screws into bosses at the ends, vent slots over the RF
-  board, "WR9R ESP32-ATU100" engraved.
+- **Front panel:** OLED window and TUNE / BYP / AUTO buttons (7 mm holes,
+  labelled). 20 mm clear behind it for the button bodies.
+- **Behind that:** the interface board on four M3 standoffs (6 mm), with
+  the DevKitC's antenna end towards the right side wall (plastic, so Wi-Fi
+  gets out: keep that wall uncoated if you shield the box). Its USB port
+  faces inward; USB is for the builder only.
+- **Middle:** rails on both side walls and the floor for a metal shield
+  plate, 137.6 × 33 × 1 mm aluminium or copper, with a 24 × 10 mm notch
+  at the top, centred 50.8 mm from its left end (looking from the front),
+  for the PROG and OLED cables. Ground it to the ATU board's ground.
+- **Rear:** the ATU-100 board on four M3 standoffs.
+- **Rear panel:** TX and ANT SO-239s (16 mm hole, 4 screws on 18.3 mm), with
+  the 12 V jack (8 mm hole) and GND stud between them.
+- **Lid:** four M3 screws into bosses on the side walls, vent slots over the
+  RF board, "WR9R ESP32-ATU100" engraved over the ESP32 side.
 
 ## Wiring
 
@@ -52,7 +54,7 @@ not the A1 mini).
 | AUTO button | ATU board RB2 pad and GND |
 | OLED | interface board J2 (moved from the ATU board's display header) |
 | Interface J1 | ATU board PROG header (5 wires, pin 1 = MCLR) |
-| DC jack | interface board 12 V terminal block, and on to the ATU board's 12 V |
+| DC jack (rear) | interface board 12 V terminal block, and on to the ATU board's 12 V |
 | SO-239s | ATU board RF in/out, short coax (RG-316) |
 
 Buttons are active low to ground; the ATU board already has the pull-ups.
