@@ -219,3 +219,21 @@ when PTT keys the amp. The tuner itself has no frequency input, so that
 needs a table of frequency → L/C learned from successful tunes, applied
 with `SET` only while PTT is off (never switch relays under RF).
 
+
+### Planned: whole-system updates over Wi-Fi
+
+Deferred until a tuner is running on the current firmware. The goal: one
+downloadable update file, and a small applet (in the Windows app, or the
+module's web page) that updates the whole system, ESP32 and PIC, with no
+USB. End users never open the box.
+
+- ESP32: OTA through esp-idf's two app slots (`ota_0` / `ota_1` +
+  `otadata`). The new image is uploaded over HTTP, written to the idle
+  slot, checked, and booted; if it fails to come up and confirm itself,
+  the bootloader rolls back to the old one.
+- PIC: already handled. The update file carries the PIC hex too, which goes
+  into `pichex`, and the existing automatic update programs the tuner.
+- **The partition table has to change first, and that needs USB once.**
+  Today's table has a single 1.75 MB `factory` app. The OTA layout (two
+  app slots, needing the 4 MB flash of the DevKitC-32D/E) must be flashed
+  before a box is closed up, even if the OTA code itself comes later.
