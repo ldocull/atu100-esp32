@@ -1,4 +1,4 @@
-//! ATU-100 remote control on the ESP32-WROOM-32E interface board
+//! ATU-100 remote control on an ESP32-DevKitC-32E plugged into the interface board
 //! (kicad/ESP32_Interface).
 //!
 //! - I2C slave at 0x42 on the tuner's display bus (GPIO21 SDA, GPIO22 SCL,

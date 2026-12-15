@@ -1,13 +1,13 @@
 # ATU100-ESP32
 
 N7DDC ATU-100 Extended board (PIC16F1938) with Wi-Fi remote control and
-in-circuit PIC programming from an ESP32-WROOM-32E interface board. Open `ATU100-ESP32.code-workspace` in VS Code.
+in-circuit PIC programming from an ESP32-DevKitC-32E on an interface board. Open `ATU100-ESP32.code-workspace` in VS Code.
 
 | Folder   | What                                                              |
 |----------|-------------------------------------------------------------------|
 | `pic/`   | ATU-100 firmware V3.2 ported from mikroC to MPLAB XC8 v3.00, plus the ESP32 link |
 | `esp32/` | Rust (esp-idf) firmware: I2C slave, Wi-Fi, web page, PIC programmer |
-| `kicad/` | `ESP32_Interface` KiCad 9 project (schematic only so far: 12 V in, 3.3 V buck, ~8.5 V Vpp, ESP32-WROOM-32E with CH340C USB programming, level-shifted PROG-header link that also lets the ESP32 program the PIC), `FacePlates` KiCad 5 panel PCB, `reference/` schematics + manual + N7DDC PCB files, `mechanical/` panel DXF/SVG and STL |
+| `kicad/` | `ESP32_Interface` KiCad 9 project (schematic only so far: 12 V in, 5 V buck feeding a socketed ESP32-DevKitC-32E, ~8.5 V Vpp, level-shifted PROG-header link that also lets the ESP32 program the PIC), `FacePlates` KiCad 5 panel PCB, `reference/` schematics + manual + N7DDC PCB files, `mechanical/` panel DXF/SVG and STL |
 
 The tuner firmware is based on David Fainitski's (N7DDC)
 [ATU-100 firmware](https://github.com/Dfinitski/N7DDC-ATU-100-mini-and-extended-boards).
@@ -38,7 +38,7 @@ The link only runs when an I2C display type is set in EEPROM cell 1
 The interface board (`kicad/ESP32_Interface`) plugs into the ATU-100's
 5-pin PROG header, and the OLED plugs into the board.
 
-| PROG header      | ESP32-WROOM-32E                          |
+| PROG header      | ESP32-DevKitC-32E                        |
 |------------------|------------------------------------------|
 | DAT / SDA (RB7)  | GPIO21, via BSS138 level shifter         |
 | CLK / SCL (RB6)  | GPIO22, via BSS138 level shifter         |
