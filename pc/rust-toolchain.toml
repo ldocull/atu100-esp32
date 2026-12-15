@@ -1,0 +1,3 @@
+# The ESP32 firmware uses the "esp" toolchain; this PC app uses normal stable Rust.
+[toolchain]
+channel = "stable"

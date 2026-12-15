@@ -49,6 +49,11 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpSe
         server.fn_handler("/api/cmd", Method::Post, move |req| -> Result<()> {
             let uri = req.uri().to_string();
             match parse_cmd(&uri) {
+                // A command queued while the tuner is silent would run
+                // whenever it next talks, possibly much later: refuse it.
+                Some(_) if !shared.lock().unwrap().online() => {
+                    reply_json(req, 409, &error_json("the tuner is not talking to the module"))
+                }
                 Some(cmd) => {
                     shared.lock().unwrap().outbox.push(cmd);
                     log::info!("queued {cmd:?}");

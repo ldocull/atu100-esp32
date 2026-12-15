@@ -1,0 +1,610 @@
+//! ATU-100 Panel: Windows control panel for the ATU-100 ESP32 module, with a
+//! TCP bridge so other programs can use the tuner (see bridge.rs).
+//!
+//! Talks to the module's web API over Wi-Fi; works without the tuner
+//! connected (Wi-Fi settings, stored PIC firmware, module status).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod bridge;
+mod discover;
+mod live;
+mod settings;
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, RichText};
+
+use api::Cmd;
+use live::{Live, LiveRef};
+use settings::Settings;
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Tuner,
+    Firmware,
+    Wifi,
+    Bridge,
+    Log,
+}
+
+struct App {
+    live: LiveRef,
+    settings: Settings,
+    bridge: bridge::Bridge,
+    tab: Tab,
+    host_edit: String,
+    // Tuner tab
+    man_ind: u8,
+    man_cap: u8,
+    man_sw: bool,
+    // Firmware tab
+    hex_path: String,
+    write_eeprom: bool,
+    // Wi-Fi tab
+    new_ssid: String,
+    new_psk: String,
+    // Bridge tab
+    port_edit: String,
+}
+
+const GOOD: Color32 = Color32::from_rgb(90, 200, 120);
+const WARN: Color32 = Color32::from_rgb(230, 180, 60);
+const BAD: Color32 = Color32::from_rgb(230, 90, 80);
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        let settings = Settings::load();
+        let live = Live::new();
+        live::spawn_poller(live.clone(), cc.egui_ctx.clone());
+        let bridge = bridge::Bridge::new();
+        bridge.apply(&live, settings.bridge_enabled, settings.bridge_port, settings.bridge_lan);
+        let mut app = App {
+            host_edit: settings.host.clone(),
+            port_edit: settings.bridge_port.to_string(),
+            hex_path: default_hex(),
+            live,
+            settings,
+            bridge,
+            tab: Tab::Tuner,
+            man_ind: 0,
+            man_cap: 0,
+            man_sw: false,
+            write_eeprom: false,
+            new_ssid: String::new(),
+            new_psk: String::new(),
+        };
+        app.find(cc.egui_ctx.clone());
+        app
+    }
+
+    /// Search for the module (starting with the saved address) in the background.
+    fn find(&mut self, ctx: egui::Context) {
+        let live = self.live.clone();
+        let last = self.host_edit.clone();
+        {
+            let mut l = live.lock().unwrap();
+            if l.searching.is_some() {
+                return;
+            }
+            l.searching = Some("searching…".into());
+        }
+        std::thread::spawn(move || {
+            let (l2, c2) = (live.clone(), ctx.clone());
+            let found = discover::find(&last, move |m| {
+                l2.lock().unwrap().searching = Some(m);
+                c2.request_repaint();
+            });
+            let mut l = live.lock().unwrap();
+            l.searching = None;
+            match found {
+                Some(h) => {
+                    l.log(format!("found the module at {h}"));
+                    l.host = h;
+                }
+                None => l.log("module not found: is it powered and on the same network? Type its IP address and press Connect."),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn connect(&mut self, host: String) {
+        let mut l = self.live.lock().unwrap();
+        l.host = host.trim().to_string();
+        l.connected = false;
+        l.status = None;
+        l.firmware = None;
+        l.wifi = None;
+        l.pic_job = None;
+    }
+
+    /// Run a request to the module in the background and log the result.
+    fn run(&self, what: &'static str, f: impl FnOnce(&api::Client) -> api::Result<String> + Send + 'static) {
+        let live = self.live.clone();
+        let Some(client) = live.lock().unwrap().client() else {
+            live.lock().unwrap().log(format!("{what}: not connected"));
+            return;
+        };
+        std::thread::spawn(move || {
+            let r = f(&client);
+            let mut l = live.lock().unwrap();
+            match r {
+                Ok(msg) if msg.is_empty() => l.log(format!("{what}: done")),
+                Ok(msg) => l.log(format!("{what}: {msg}")),
+                Err(e) => l.log(format!("{what} failed: {e}")),
+            }
+        });
+    }
+
+    fn send(&self, cmd: Cmd) {
+        self.run("command", move |c| c.send(cmd).map(|_| format!("{cmd:?} sent")));
+    }
+
+    fn read_hex(&self) -> Option<Vec<u8>> {
+        match std::fs::read(&self.hex_path) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                self.live.lock().unwrap().log(format!("cannot read {}: {e}", self.hex_path));
+                None
+            }
+        }
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.save();
+    }
+
+    // ---------------------------------------------------------------- UI
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let (connected, host, searching, error, tuner) = {
+            let l = self.live.lock().unwrap();
+            (l.connected, l.host.clone(), l.searching.clone(), l.error.clone(), l.tuner_online())
+        };
+        ui.horizontal(|ui| {
+            ui.label("Module:");
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.host_edit).desired_width(140.0).hint_text("IP address"));
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Connect").clicked() || enter {
+                let h = self.host_edit.clone();
+                self.connect(h);
+            }
+            if ui.add_enabled(searching.is_none(), egui::Button::new("Find")).clicked() {
+                self.find(ui.ctx().clone());
+            }
+            ui.separator();
+            if let Some(m) = &searching {
+                ui.spinner();
+                ui.label(m);
+            } else if connected {
+                ui.colored_label(GOOD, format!("● module {host}"));
+                if tuner {
+                    ui.colored_label(GOOD, "● tuner");
+                } else {
+                    ui.colored_label(WARN, "○ tuner not talking");
+                }
+            } else if host.is_empty() {
+                ui.colored_label(WARN, "not connected");
+            } else {
+                ui.colored_label(BAD, format!("✖ {host}: {}", error.unwrap_or_else(|| "connecting…".into())));
+            }
+        });
+        // Remember a host that answered.
+        if connected && !host.is_empty() && self.settings.host != host {
+            self.settings.host = host.clone();
+            self.host_edit = host;
+            self.save_settings();
+        }
+    }
+
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (t, name) in [
+                (Tab::Tuner, "Tuner"),
+                (Tab::Firmware, "PIC firmware"),
+                (Tab::Wifi, "Wi-Fi"),
+                (Tab::Bridge, "Bridge"),
+                (Tab::Log, "Log"),
+            ] {
+                ui.selectable_value(&mut self.tab, t, name);
+            }
+        });
+        ui.separator();
+    }
+
+    fn tuner_tab(&mut self, ui: &mut egui::Ui) {
+        let (connected, st) = {
+            let l = self.live.lock().unwrap();
+            (l.connected, l.status.clone())
+        };
+        let st = st.unwrap_or_default();
+        let has = connected && st.online && st.has_tuner_data();
+
+        if !connected {
+            ui.label("Not connected to the module.");
+        } else if !st.online {
+            ui.colored_label(
+                WARN,
+                "The module is running, but the tuner is not talking to it. Check the ribbon to the tuner's PROG header and the 12 V supply.",
+            );
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let swr = st.swr.filter(|_| has);
+            let swr_col = match swr {
+                Some(s) if s < 1.5 => GOOD,
+                Some(s) if s < 2.5 => WARN,
+                Some(_) => BAD,
+                None => Color32::GRAY,
+            };
+            big(ui, "SWR", swr.map(|s| format!("{s:.2}")), swr_col);
+            big(ui, "Power", st.power_w.filter(|_| has).map(|p| format!("{p:.1} W")), Color32::WHITE);
+            big(ui, "L", st.l_uh.filter(|_| has).map(|l| format!("{l:.2} µH")), Color32::WHITE);
+            big(ui, "C", st.c_pf.filter(|_| has).map(|c| format!("{c} pF")), Color32::WHITE);
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let flag = |ui: &mut egui::Ui, name: &str, on: Option<bool>, col: Color32| {
+                let on = has && on.unwrap_or(false);
+                ui.label(RichText::new(name).color(if on { col } else { Color32::DARK_GRAY }).strong());
+            };
+            flag(ui, "AUTO", st.auto, GOOD);
+            flag(ui, "BYPASS", st.bypass, WARN);
+            flag(ui, "TUNING", st.tuning, WARN);
+            flag(ui, "OVERLOAD", st.overload, BAD);
+            if has {
+                ui.label(format!(
+                    "relays ind {} cap {} {}",
+                    st.ind.unwrap_or(0),
+                    st.cap.unwrap_or(0),
+                    if st.sw == Some(1) { "C at output" } else { "C at input" }
+                ));
+            }
+            if let Some(p) = &st.pending {
+                ui.label(format!("sending {p}…"));
+            }
+        });
+
+        ui.add_space(10.0);
+        // Commands wait in the module until the tuner talks, so only offer
+        // them while it does.
+        ui.add_enabled_ui(connected && st.online, |ui| {
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("  TUNE  ").size(18.0))).on_hover_text("Start a tune. Key the radio (a few watts) so the tuner has RF to measure.").clicked() {
+                    self.send(Cmd::Tune);
+                }
+                let bypass = st.bypass.unwrap_or(false);
+                if ui.button(if bypass { "Bypass OFF" } else { "Bypass ON" }).clicked() {
+                    self.send(Cmd::Bypass(!bypass));
+                }
+                let auto = st.auto.unwrap_or(false);
+                if ui.button(if auto { "Auto OFF" } else { "Auto ON" }).clicked() {
+                    self.send(Cmd::Auto(!auto));
+                }
+                if ui.button("Reset L/C").on_hover_text("Set L and C to zero").clicked() {
+                    self.send(Cmd::Reset);
+                }
+                if ui.button("Wake display").clicked() {
+                    self.send(Cmd::Wake);
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.group(|ui| {
+                ui.label(RichText::new("Manual L/C").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Inductors");
+                    ui.add(egui::Slider::new(&mut self.man_ind, 0..=127));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Capacitors");
+                    ui.add(egui::Slider::new(&mut self.man_cap, 0..=127));
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.man_sw, "C at output side");
+                    if ui.button("Set").clicked() {
+                        self.send(Cmd::SetLc { ind: self.man_ind, cap: self.man_cap, sw: self.man_sw });
+                    }
+                    if has && ui.button("Copy current").clicked() {
+                        self.man_ind = st.ind.unwrap_or(0);
+                        self.man_cap = st.cap.unwrap_or(0);
+                        self.man_sw = st.sw == Some(1);
+                    }
+                });
+            });
+        });
+    }
+
+    fn firmware_tab(&mut self, ui: &mut egui::Ui) {
+        let (connected, fw, job, online) = {
+            let l = self.live.lock().unwrap();
+            (l.connected, l.firmware.clone(), l.pic_job.clone(), l.tuner_online())
+        };
+        let fw = fw.unwrap_or_default();
+
+        egui::Grid::new("fw").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            ui.label("Stored in module:");
+            ui.label(fw.stored.clone().map(|s| format!("{s}  ({} words)", fw.words)).unwrap_or_else(|| "nothing (automatic update off)".into()));
+            ui.end_row();
+            ui.label("PIC is running:");
+            ui.label(match (&fw.pic, online) {
+                (Some(p), _) => p.clone(),
+                (None, true) => "unknown (older firmware)".into(),
+                (None, false) => "- (tuner not talking)".into(),
+            });
+            ui.end_row();
+            ui.label("Up to date:");
+            if fw.stored.is_none() {
+                ui.label("-");
+            } else if fw.up_to_date {
+                ui.colored_label(GOOD, "yes");
+            } else {
+                ui.colored_label(WARN, "no");
+            }
+            ui.end_row();
+            ui.label("Note:");
+            ui.label(&fw.note);
+            ui.end_row();
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(".hex file:");
+            ui.add(egui::TextEdit::singleline(&mut self.hex_path).desired_width(360.0));
+            if ui.button("Browse…").clicked() {
+                let mut dlg = rfd::FileDialog::new().add_filter("Intel HEX", &["hex"]);
+                let dir = if self.settings.hex_dir.is_empty() {
+                    PathBuf::from(&self.hex_path).parent().map(|p| p.to_path_buf())
+                } else {
+                    Some(PathBuf::from(&self.settings.hex_dir))
+                };
+                if let Some(d) = dir.filter(|d| d.is_dir()) {
+                    dlg = dlg.set_directory(d);
+                }
+                if let Some(p) = dlg.pick_file() {
+                    if let Some(d) = p.parent() {
+                        self.settings.hex_dir = d.display().to_string();
+                        self.save_settings();
+                    }
+                    self.hex_path = p.display().to_string();
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.add_enabled_ui(connected, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Store for auto-update")
+                    .on_hover_text("Keep this file in the module. It programs the PIC automatically whenever the PIC runs different firmware and there is no RF.")
+                    .clicked()
+                {
+                    if let Some(hex) = self.read_hex() {
+                        self.run("store firmware", move |c| c.store_firmware(&hex).map(|f| f.note));
+                    }
+                }
+                if ui.add_enabled(fw.stored.is_some(), egui::Button::new("Remove stored")).clicked() {
+                    self.run("remove firmware", |c| c.remove_firmware().map(|f| f.note));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Program PIC now").on_hover_text("Program this file into the PIC once, now. Needs the tuner's 12 V supply. No RF while it runs.").clicked() {
+                    if let Some(hex) = self.read_hex() {
+                        let ee = self.write_eeprom;
+                        self.run("program", move |c| c.program(&hex, ee).map(|_| "started".into()));
+                    }
+                }
+                ui.checkbox(&mut self.write_eeprom, "Also write EEPROM (replaces your settings)");
+                if ui.button("Read chip ID").on_hover_text("Checks the ICSP wiring without changing anything").clicked() {
+                    self.run("read chip ID", |c| c.identify().map(|_| "started".into()));
+                }
+            });
+        });
+
+        if let Some(j) = job.filter(|j| j.state != "idle") {
+            ui.add_space(8.0);
+            let col = match j.state.as_str() {
+                "ok" => GOOD,
+                "error" => BAD,
+                _ => WARN,
+            };
+            ui.colored_label(col, format!("Programmer: {}  {}", j.state, j.msg));
+            if j.state == "busy" || j.state == "queued" {
+                ui.add(egui::ProgressBar::new(j.progress as f32 / 100.0).show_percentage());
+            }
+        }
+    }
+
+    fn wifi_tab(&mut self, ui: &mut egui::Ui) {
+        let (connected, w) = {
+            let l = self.live.lock().unwrap();
+            (l.connected, l.wifi.clone())
+        };
+        match &w {
+            Some(w) => {
+                egui::Grid::new("wifi").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                    ui.label("Mode:");
+                    ui.label(match w.mode.as_str() {
+                        "client" => "joined a network".to_string(),
+                        "setup" => format!("setup access point '{}'", w.setup_ssid),
+                        m => m.to_string(),
+                    });
+                    ui.end_row();
+                    ui.label("Network:");
+                    ui.label(&w.ssid);
+                    ui.end_row();
+                    ui.label("Address:");
+                    ui.label(w.ip.clone().unwrap_or_else(|| "-".into()));
+                    ui.end_row();
+                    ui.label("Settings from:");
+                    ui.label(if w.saved { "saved in the module" } else { "built into the firmware (cfg.toml)" });
+                    ui.end_row();
+                });
+            }
+            None => {
+                ui.label(if connected { "Reading…" } else { "Not connected to the module." });
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.add_enabled_ui(connected, |ui| {
+            ui.group(|ui| {
+                ui.label(RichText::new("Join another network").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Network name");
+                    ui.text_edit_singleline(&mut self.new_ssid);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Password     ");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_psk).password(true));
+                });
+                if ui.button("Save and restart module").clicked() {
+                    let (s, p) = (self.new_ssid.trim().to_string(), self.new_psk.clone());
+                    self.new_psk.clear();
+                    self.run("Wi-Fi", move |c| {
+                        c.set_wifi(&s, &p).map(|_| format!("saved '{s}'; the module restarts and joins it. Press Find if its address changes."))
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            if ui
+                .button("Forget saved network")
+                .on_hover_text("The module goes back to the network built into its firmware, or to its setup access point")
+                .clicked()
+            {
+                self.run("Wi-Fi", |c| c.forget_wifi().map(|_| "forgotten; the module restarts".into()));
+            }
+        });
+    }
+
+    fn bridge_tab(&mut self, ui: &mut egui::Ui) {
+        let (clients, err) = {
+            let l = self.live.lock().unwrap();
+            (l.bridge_clients, l.bridge_error.clone())
+        };
+        ui.label("Other programs can use the tuner through this app with a simple text protocol over TCP.");
+        ui.add_space(6.0);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut self.settings.bridge_enabled, "Bridge on").changed();
+            ui.label("Port");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.port_edit).desired_width(60.0));
+            if r.lost_focus() {
+                if let Ok(p) = self.port_edit.trim().parse::<u16>() {
+                    if p != self.settings.bridge_port && p > 0 {
+                        self.settings.bridge_port = p;
+                        changed = true;
+                    }
+                }
+                self.port_edit = self.settings.bridge_port.to_string();
+            }
+            changed |= ui
+                .checkbox(&mut self.settings.bridge_lan, "Allow other computers")
+                .on_hover_text("Off: only programs on this PC can connect. On: anyone on your network can.")
+                .changed();
+        });
+        if changed {
+            self.save_settings();
+            self.bridge.apply(&self.live, self.settings.bridge_enabled, self.settings.bridge_port, self.settings.bridge_lan);
+        }
+        match err {
+            Some(e) => {
+                ui.colored_label(BAD, e);
+            }
+            None if self.settings.bridge_enabled => {
+                let host = if self.settings.bridge_lan { "this PC's address" } else { "127.0.0.1" };
+                ui.colored_label(GOOD, format!("Listening on {host}, port {}. {clients} connected.", self.settings.bridge_port));
+            }
+            None => {
+                ui.label("Bridge is off.");
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Commands (one per line, replies are one line)").strong());
+        ui.label(
+            RichText::new(
+                "STATUS                 -> STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0\n\
+                 WATCH ON | WATCH OFF   -> OK, then a STATUS line whenever it changes\n\
+                 TUNE                   -> OK\n\
+                 BYPASS ON | OFF        -> OK\n\
+                 AUTO ON | OFF          -> OK\n\
+                 SET <ind> <cap> <sw>   -> OK   (0-127, 0-127, 0/1)\n\
+                 RESET | WAKE           -> OK\n\
+                 HELP | QUIT\n\
+                 Errors: ERR <message>",
+            )
+            .monospace(),
+        );
+        ui.add_space(4.0);
+        ui.label(format!("Try it: open PowerShell and run   telnet 127.0.0.1 {}", self.settings.bridge_port));
+        ui.label(RichText::new("(Telnet is a Windows optional feature; any TCP terminal such as PuTTY in Raw mode works too.)").weak());
+    }
+
+    fn log_tab(&mut self, ui: &mut egui::Ui) {
+        let lines: Vec<String> = self.live.lock().unwrap().log.iter().cloned().collect();
+        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
+            for l in lines {
+                ui.label(RichText::new(l).monospace());
+            }
+        });
+    }
+}
+
+fn big(ui: &mut egui::Ui, label: &str, value: Option<String>, col: Color32) {
+    ui.group(|ui| {
+        ui.set_min_width(110.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).weak());
+            ui.label(RichText::new(value.unwrap_or_else(|| "--".into())).size(28.0).color(col).strong());
+        });
+    });
+}
+
+/// The PIC build output, if this app sits in the project folder.
+fn default_hex() -> String {
+    let candidates = [
+        std::env::current_dir().ok().map(|d| d.join("../pic/build/ATU100-ESP32.hex")),
+        std::env::current_dir().ok().map(|d| d.join("pic/build/ATU100-ESP32.hex")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.display().to_string().trim_start_matches(r"\\?\").to_string())
+        .unwrap_or_default()
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.top_bar(ui);
+            ui.add_space(2.0);
+        });
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            self.tabs(ui);
+            match self.tab {
+                Tab::Tuner => self.tuner_tab(ui),
+                Tab::Firmware => self.firmware_tab(ui),
+                Tab::Wifi => self.wifi_tab(ui),
+                Tab::Bridge => self.bridge_tab(ui),
+                Tab::Log => self.log_tab(ui),
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ATU-100 Panel")
+            .with_inner_size([760.0, 520.0])
+            .with_min_inner_size([560.0, 400.0]),
+        ..Default::default()
+    };
+    eframe::run_native("ATU-100 Panel", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}

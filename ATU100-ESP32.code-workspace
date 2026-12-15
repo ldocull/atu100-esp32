@@ -2,6 +2,7 @@
     "folders": [
         { "name": "PIC16F1938 (XC8)", "path": "pic" },
         { "name": "ESP32 (Rust)", "path": "esp32" },
+        { "name": "Windows panel (Rust)", "path": "pc" },
         { "name": "KiCAD & docs", "path": "kicad" },
         { "name": "(root)", "path": "." }
     ],

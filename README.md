@@ -7,6 +7,7 @@ in-circuit PIC programming from an ESP32-DevKitC-32E on an interface board. Open
 |----------|-------------------------------------------------------------------|
 | `pic/`   | ATU-100 firmware V3.2 ported from mikroC to MPLAB XC8 v3.00, plus the ESP32 link |
 | `esp32/` | Rust (esp-idf) firmware: I2C slave, Wi-Fi, web page, PIC programmer |
+| `pc/`    | Rust Windows app **ATU-100 Panel**: control panel window plus a TCP bridge for other programs |
 | `kicad/` | `ESP32_Interface` KiCad 9 project (schematic only so far: 12 V in, 5 V buck feeding a socketed ESP32-DevKitC-32E, ~8.5 V Vpp, level-shifted PROG-header link that also lets the ESP32 program the PIC), `FacePlates` KiCad 5 panel PCB, `reference/` schematics + manual + N7DDC PCB files, `mechanical/` panel DXF/SVG and STL |
 
 The tuner firmware is based on David Fainitski's (N7DDC)
@@ -155,3 +156,57 @@ Things to know:
 - The setup access point has no password; anyone in range can reach the
   page while it is up. It only opens when the configured network can't be
   joined.
+
+## Windows app (`pc/`)
+
+**ATU-100 Panel** talks to the ESP32 over Wi-Fi through the same web API as
+the module's page. It works without the tuner attached: Wi-Fi settings,
+stored PIC firmware and the module's status all come from the ESP32.
+
+Build and run (normal stable Rust, not the ESP toolchain):
+
+```
+cd pc
+cargo run --release
+```
+
+The exe is `pc\target\release\atu100-panel.exe`; it needs nothing else.
+
+- **Finding the module:** at start it tries the last address that worked,
+  the name `atu100`, the setup access point (192.168.71.1), then scans this
+  PC's own /24 network. **Find** repeats that; or type the IP and press
+  **Connect**.
+- **Tabs:** Tuner (SWR, power, L/C, Tune / Bypass / Auto / Reset, manual
+  L/C), PIC firmware (store for auto-update, program once, read chip ID),
+  Wi-Fi (join another network, forget), Bridge, Log.
+- **Settings** are kept in `%APPDATA%\ATU100-Panel\settings.json`.
+
+### TCP bridge
+
+Other programs (loggers, scripts, a future rig-following server) can use the
+tuner through the app: connect to `127.0.0.1:4590` (port and "allow other
+computers" are on the Bridge tab) and send one command per line:
+
+| Command | Reply |
+|---|---|
+| `STATUS` | `STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0` (or `module=1 tuner=0`, `module=0 tuner=0`) |
+| `WATCH ON` / `WATCH OFF` | `OK`, then a `STATUS` line whenever it changes |
+| `TUNE` | `OK` |
+| `BYPASS ON` / `BYPASS OFF`, `AUTO ON` / `AUTO OFF` | `OK` |
+| `SET <ind> <cap> <sw>` | `OK` (0-127, 0-127, 0/1) |
+| `RESET`, `WAKE` | `OK` |
+| `HELP`, `QUIT` | command list, `BYE` |
+
+Errors are `ERR <message>`.
+
+### Planned: follow the radio
+
+This app is meant to grow into the
+[gpa100_server](https://github.com/ldocull/gpa100_server) role (same Rust /
+eframe stack): read the rig's frequency through Hamlib `rigctld`, drive the
+GPA100 amplifier's band over Bluetooth, and preset the tuner's L/C for the
+new frequency while the radio is in receive, so the match is already there
+when PTT keys the amp. The tuner itself has no frequency input, so that
+needs a table of frequency → L/C learned from successful tunes, applied
+with `SET` only while PTT is off (never switch relays under RF).
+

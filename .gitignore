@@ -6,3 +6,4 @@ kicad/**/*-bak
 kicad/**/fp-info-cache
 
 kicad/**/*-backups/
+pc/target/
