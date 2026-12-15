@@ -12,8 +12,17 @@ in-circuit PIC programming from an ESP32-DevKitC-32E on an interface board. Open
 
 The tuner firmware is based on David Fainitski's (N7DDC)
 [ATU-100 firmware](https://github.com/Dfinitski/N7DDC-ATU-100-mini-and-extended-boards).
-That repository has no licence file, so check with the author before
-publishing this port.
+The repository has no licence file, but his user manual (the 2023 English
+edition, `kicad/reference/230403 ENG_ATU-100_Extended_Board_User_Manual.pdf`)
+opens with: *"There are no restrictions and prohibitions on the use of this
+material for any purpose, as well as all related materials, the author of
+which is N7DDC."* The PIC firmware in `pic/` is a port of his V3.2 sources
+under that grant. Credit to David Fainitski, N7DDC, for the tuner design and
+its firmware.
+
+The ESP32 firmware (`esp32/`), the Windows app (`pc/`), the tools and the
+interface board (`kicad/ESP32_Interface`) are this project's own work; the
+ESP32 uses its own font and display code, not the tuner firmware's.
 
 ## Build everything
 
