@@ -284,10 +284,10 @@ def build_base(doc):
     pocket(body, "BossHoles", s.bind(), "BOSS_SCREW_L")
 
     # OLED posts on the inside of the front wall (XZ sketch at the post middle)
-    s = Sk(body, "SkOledPosts", "XZ_Plane", "-(WALL + OLED_GLASS_T / 2)")
+    s = Sk(body, "SkOledPosts", "XZ_Plane", "-(WALL + OLED_GLASS_T / 2 - 0.05)")
     for i, (sx, sz) in enumerate([("-", "-"), ("+", "-"), ("-", "+"), ("+", "+")]):
         s.circle(f"post{i+1}", f"WALL + OLED_X {sx} OLED_PITCH_X / 2", f"FLOOR + PANEL_Z {sz} OLED_PITCH_Z / 2", "OLED_POST_D")
-    pad(body, "OledPosts", s.bind(), "OLED_GLASS_T + 0.2", midplane=True)
+    pad(body, "OledPosts", s.bind(), "OLED_GLASS_T + 0.1", midplane=True)   # 0.1 into the wall, ends at the glass
 
     # Front panel cut-outs (XZ sketch on the front face, cut both ways)
     s = Sk(body, "SkFrontPanel", "XZ_Plane", "0")
