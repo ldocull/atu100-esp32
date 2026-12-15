@@ -1,0 +1,10 @@
+[package]
+name = "tune_sim"
+version = "0.1.0"
+edition = "2021"
+description = "Scores tuning-memory presets (esp32/src/tune_memory.rs) on simulated antennas"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

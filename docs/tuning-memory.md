@@ -2,7 +2,9 @@
 
 Goal: when the radio changes frequency, the tuner is already close to a
 match before RF arrives, so the amplifier (GPA100) sees a good load from the
-first keying. Status: idea and design; nothing implemented yet.
+first keying. Status: design, with the maths written (`esp32/src/tune_memory.rs`, not yet
+wired into the firmware) and checked in simulation (`tools/tune_sim`,
+results below).
 
 ## The idea (WR9R)
 
@@ -57,11 +59,9 @@ To preset a new frequency:
 
 1. Estimate Z_ant(f) from the learned points of that band:
    - one point: use it as is (nearest neighbour);
-   - two points: straight line in R and X;
-   - three or more: least squares. A physical model fits well: near
-     resonance an antenna behaves like a series RLC, so
-     X(f) ≈ a·f - b/f (linear in a and b), and R(f) changes slowly
-     (constant or a straight line). Weight recent and low-SWR points more.
+   - two or more: straight line in R and X between the learned points
+     either side (the nearest two beyond the ends). A fitted antenna model
+     (series RLC, X ≈ a·f - b/f) was tried and dropped: see the results.
 2. Pick the relay setting that best matches that impedance: try all
    128 × 128 × 2 = 32,768 combinations and keep the one with the lowest
    predicted SWR. That is a few milliseconds on the ESP32, and it gives
@@ -94,11 +94,75 @@ are marked stale: kept, but weighted down until confirmed. Later this could
 grow into named antenna profiles (one table set each), chosen by hand or
 recognised from the measured impedance.
 
+## Start-up calibration with known loads (WR9R)
+
+Before learning antennas, tune into known loads on each band:
+
+1. **50 Ω dummy load, every band.** The match should be all relays off at
+   SWR about 1.0. This checks every band's detector reading (its SWR floor)
+   and that the tuner isn't adding anything. It cannot measure the tuner's
+   own strays: in simulation, a tuner with 40 nH and 15 pF of strays still
+   chose all-off into 50 Ω, so the fit learned nothing (0 nH, 0 pF).
+2. **A second known load, every band: 100 Ω** (two 50 Ω dummy loads in
+   series, or a non-inductive 100 Ω resistor; 25 Ω = two in parallel also
+   works). Now the tuner has to use real L and C, and the settings it lands
+   on reveal the strays. Simulated: true 40 nH / 15 pF, fitted 46 nH /
+   17 pF (`fit_strays`). On 10 m that cut the median preset SWR from 18.5
+   to 3.2 with two learned points; below 20 m strays hardly matter.
+
+The fitted strays go into the network model the memory uses for every
+band.
+
+## Simulation results
+
+`tools/tune_sim` (`cargo run --release`, about 20 s) plays an ideal
+autotune on simulated antennas, learns 1, 2, 3 or 5 frequencies per band,
+and scores the preset at every 3 kHz cell (sampled on 10 m and 6 m) by the
+SWR it really gives. Antennas: dipoles on 160/80/40/6 m, a 40 m dipole used
+on 20 m through 18 m of coax, a 20 m dipole on 10 m through 12 m of coax.
+
+Median preset SWR with 2 learned points per band (ideal tuner):
+
+| Antenna | Full autotune | Copy nearest relays | Linear in R, X | Fitted model |
+|---|---|---|---|---|
+| 160 m inverted-L | 1.01 | 1.18 | 1.02 | 1.02 |
+| 80 m dipole | 1.01 | 1.55 | 1.03 | 1.03 |
+| 40 m dipole | 1.02 | 1.13 | 1.02 | 1.02 |
+| 40 m dipole on 20 m, coax | 1.09 | 9.18 | 1.22 | 2.05 |
+| 20 m dipole on 10 m, coax | 1.77 | 70.6 | 1.85 | 1.82 |
+| 6 m dipole | 1.11 | 1.19 | 1.11 | 1.11 |
+
+What it shows:
+
+- **Interpolating impedance is the method.** A straight line in R and X
+  between the learned points either side is as good as a full tune on
+  resonant antennas from two points, and the best on the coax cases.
+  Copying the nearest relay pattern is fine close to a learned point and
+  useless on mismatched, coax-fed antennas.
+- **The fitted antenna model** (X = a·f - b/f) adds nothing on simple
+  dipoles and fails when coax transforms the impedance; it is not worth
+  having. Interpolating the reflection coefficient in polar form (the
+  `LinearGamma` method) was also tried: no better on average.
+- **Hard antennas need more points.** On the 10 m coax case even a full
+  autotune only reaches SWR 1.77; presets there take 10-15 search steps to
+  finish, against about 1 elsewhere.
+- **Finishing the tune is short.** After an impedance preset the local
+  search usually needs one measurement (already good) and rarely more
+  than 10, against a full autotune.
+- **Strays matter only on the high bands**, and the 100 Ω calibration
+  above deals with them.
+
 ## Safety rules
 
 - Never switch relays with high power on them: presets only while PTT is
   off; searching only at tune power, with the amplifier in standby or
   bypassed.
+- The GPA100 speaks an IC-705-style protocol over Bluetooth; standby is
+  likely to be available. When the app controls the rig fully, it simply
+  doesn't key PTT until the preset is in. When the rig keys PTT itself
+  (operator, digital mode software), we can't hold it off: the preset has
+  to be sent as soon as the frequency changes, and a search must never
+  start while RF is above tune power.
 - The PIC keeps its own protections (maximum tune power, overload).
 - A preset whose predicted SWR is poor is still better than a stale relay
   setting from another band; with no learned point in the band, leave the
@@ -115,8 +179,10 @@ recognised from the measured impedance.
 
 ## Open questions
 
-- Can the GPA100 be put in standby over Bluetooth during a tune, or only
-  its band changed?
+- Which GPA100 commands are available over Bluetooth (standby is
+  expected; it follows the IC-705 protocol)?
+- How fast does a frequency change reach the ESP32 when the rig keys PTT
+  itself, against how fast the operator transmits after tuning the dial?
 - How fast does the PIC report SWR after a SET (the relay settle time is
   15 ms; the status frame goes out once per main-loop pass)?
 - Should presets be computed on the ESP32 or the PC? The ESP32 is
