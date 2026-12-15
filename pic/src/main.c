@@ -8,6 +8,8 @@
 //  - Bypass and Auto button actions moved into functions so the ESP32
 //    link can trigger them too
 //  - esp_service(): ESP32 link on the display I2C bus (see esp_link.h)
+//  - the ESP32 can put a text message on the display (its IP address,
+//    Wi-Fi setup hints); msg_show() / msg_end()
 
 #include "compat.h"
 #include "oled_control.h"
@@ -49,6 +51,12 @@ static void display_wake(void);
 static uint16_t calc_l_nh(void);
 static uint16_t calc_c_pf(void);
 static void esp_service(void);
+static uint8_t buttons_active(void);
+static void msg_end(void);
+
+// ESP32 text message (see esp_link.h)
+static char msg_text[ESP_TEXT_LINES * ESP_TEXT_COLS];
+static int msg_cnt = 0;            // main-loop passes left; 0 = no message
 
 void main(void)
 {
@@ -59,6 +67,7 @@ void main(void)
     CLRWDT();
     cells_init();
     Soft_I2C_Init();
+    esp_link_init();
     if (type == 0) {   // 2-colour LED reset
         LATBbits.LATB6 = 1;
         LATBbits.LATB7 = 1;
@@ -150,6 +159,10 @@ void main(void)
     while (1) {
         CLRWDT();
         lcd_pwr();
+
+        if (msg_cnt != 0) {        // ESP32 message on screen
+            if (--msg_cnt == 0 || Power >= 10 || Soft_tune || buttons_active()) msg_end();
+        }
 
         if (Test == 0) button_proc();
         else button_proc_test();
@@ -882,19 +895,62 @@ static void fill_status(esp_status_t *st)
     st->swr = (int16_t)(tuning ? SWR : last_swr);
     st->l_nh = calc_l_nh();
     st->c_pf = calc_c_pf();
+    st->disp_type = type;
 }
 
-static void esp_service(void)
+// Draw the message buffer. 2-line displays: lines 0-1, 16 characters each
+// (plus a space to blank column 16). 128x64: lines 0-3, 10 characters.
+static void msg_draw(void)
 {
-    esp_status_t st;
-    esp_cmd_t c;
+    uint8_t l;
+    led_hold = 0;
+    if (type == 4 || type == 5) {
+        for (l = 0; l < 4; l++) led_wr_str((uint8_t)(l * 2), 4, &msg_text[l * ESP_TEXT_COLS], 10);
+    } else {
+        for (l = 0; l < 2; l++) {
+            led_wr_str(l, 0, &msg_text[l * ESP_TEXT_COLS], ESP_TEXT_COLS);
+            if (type != 1) led_wr_str(l, ESP_TEXT_COLS, " ", 1);
+        }
+    }
+    led_hold = 1;
+}
 
-    fill_status(&st);
-    if (!esp_link_exchange(&st, &c)) return;
-    esp_link_done();
-    if (Test) return;              // remote control is off in test mode
+static void msg_show(uint8_t secs)
+{
+    if (type == 0) return;           // no display
+    if (secs == 0) { msg_end(); return; }
+    (void)wake_if_off();
+    if (Dysp_delay != 0) dysp_cnt = (int)((Dysp_delay + secs) * dysp_cnt_mult);
+    msg_draw();
+    msg_cnt = (int)(secs * dysp_cnt_mult);
+    if (msg_cnt == 0) msg_cnt = 1;
+}
 
-    switch (c.cmd) {
+// Back to the normal screen
+static void msg_end(void)
+{
+    uint8_t i;
+    if (led_hold == 0) { msg_cnt = 0; return; }
+    for (i = 0; i < sizeof msg_text; i++) msg_text[i] = ' ';
+    msg_draw();                      // blank the message area
+    led_hold = 0;
+    msg_cnt = 0;
+    lcd_prep_short = 1;
+    Loss_mode = 0;
+    lcd_prep();                      // labels and L/C
+    show_mode_mark();
+    SWR_old = 10000;                 // values redraw on the next pass
+    Power_old = 10000;
+}
+
+// Run one command. Returns 1 for text commands, which usually come in a
+// burst, so the caller keeps exchanging frames.
+static uint8_t esp_run(const esp_cmd_t *c)
+{
+    uint8_t i;
+    if (c->cmd < ESP_CMD_TEXT_CLR) msg_end();
+
+    switch (c->cmd) {
     case ESP_CMD_TUNE:
         Soft_tune = 1;             // button_proc() runs the tune next pass
         break;
@@ -905,18 +961,18 @@ static void esp_service(void)
         break;
     case ESP_CMD_BYPASS:
         display_wake();
-        if ((c.arg[0] ? 1 : 0) != bypas) bypass_toggle();
+        if ((c->arg[0] ? 1 : 0) != bypas) bypass_toggle();
         break;
     case ESP_CMD_AUTO:
         display_wake();
-        if (bypas == 0 && (c.arg[0] ? 1 : 0) != Auto) auto_toggle();
+        if (bypas == 0 && (c->arg[0] ? 1 : 0) != Auto) auto_toggle();
         break;
     case ESP_CMD_SET_LC:
         display_wake();
         if (bypas == 0) {
-            ind = c.arg[0] & 0x7F;
-            cap = c.arg[1] & 0x7F;
-            SW = c.arg[2] ? 1 : 0;
+            ind = c->arg[0] & 0x7F;
+            cap = c->arg[1] & 0x7F;
+            SW = c->arg[2] ? 1 : 0;
             set_ind(ind);
             set_cap(cap);
             set_sw(SW);
@@ -929,8 +985,46 @@ static void esp_service(void)
     case ESP_CMD_WAKE:
         display_wake();
         break;
+    case ESP_CMD_TEXT_CLR:
+        for (i = 0; i < sizeof msg_text; i++) msg_text[i] = ' ';
+        return 1;
+    case ESP_CMD_TEXT_PUT:
+        i = c->arg[0];
+        if (i < sizeof msg_text) {
+            msg_text[i] = (c->arg[1] >= ' ' && c->arg[1] <= '~') ? (char)c->arg[1] : ' ';
+            if (i + 1u < sizeof msg_text)
+                msg_text[i + 1] = (c->arg[2] >= ' ' && c->arg[2] <= '~') ? (char)c->arg[2] : ' ';
+        }
+        return 1;
+    case ESP_CMD_TEXT_SHOW:
+        if (Power < 10 && !tuning) msg_show(c->arg[0]);
+        break;
     default:
         break;
+    }
+    return 0;
+}
+
+static void esp_service(void)
+{
+    esp_status_t st;
+    esp_cmd_t c;
+    uint8_t n, miss = 0;
+
+    for (n = 0; n < 100; n++) {
+        CLRWDT();
+        fill_status(&st);
+        if (!esp_link_exchange(&st, &c)) {
+            // In a burst the ESP32 needs a moment to queue the next frame
+            if (n == 0 || ++miss > 3) return;
+            Delay_ms(10);
+            continue;
+        }
+        miss = 0;
+        esp_link_done();
+        if (Test) return;          // remote control is off in test mode
+        if (!esp_run(&c)) return;
+        Delay_ms(10);
     }
 }
 

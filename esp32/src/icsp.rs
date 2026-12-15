@@ -153,6 +153,41 @@ impl<'a> Icsp<'a> {
         (id, [c1, c2])
     }
 
+    /// The four user ID words (0x8000-0x8003).
+    pub fn read_user_ids(&mut self) -> [u16; 4] {
+        self.goto_config();
+        let mut u = [0u16; 4];
+        for w in u.iter_mut() {
+            *w = self.read_word(cmd::READ_PROG);
+            self.inc(1);
+        }
+        u
+    }
+
+    /// The first `n` words of program memory.
+    pub fn read_prog(&mut self, n: usize) -> Vec<u16> {
+        self.command(cmd::RESET_ADDR);
+        (0..n)
+            .map(|_| {
+                let w = self.read_word(cmd::READ_PROG);
+                self.inc(1);
+                w
+            })
+            .collect()
+    }
+
+    /// The first `n` bytes of data EEPROM.
+    pub fn read_eeprom(&mut self, n: usize) -> Vec<u8> {
+        self.command(cmd::RESET_ADDR);
+        (0..n.min(EEPROM_BYTES))
+            .map(|_| {
+                let b = (self.read_word(cmd::READ_DATA) & 0xFF) as u8;
+                self.inc(1);
+                b
+            })
+            .collect()
+    }
+
     pub fn check_device(&mut self) -> anyhow::Result<u16> {
         let (id, _) = self.read_config_space();
         if id & DEVID_MASK != DEVID_PIC16F1938 {
@@ -220,6 +255,14 @@ impl<'a> Icsp<'a> {
                     sleep(T_PROG_CFG);
                 }
                 self.command(cmd::INC_ADDR);
+            }
+            let got = self.read_user_ids();
+            for (i, want) in img.user_id.iter().enumerate() {
+                if let Some(want) = *want {
+                    if got[i] != want {
+                        anyhow::bail!("user ID {i} verify failed: wrote 0x{want:04X}, read 0x{:04X}", got[i]);
+                    }
+                }
             }
         }
 

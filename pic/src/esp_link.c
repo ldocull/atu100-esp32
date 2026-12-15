@@ -5,6 +5,30 @@
 
 static uint8_t ack_seq = 0;      // last command sequence handled
 static uint8_t pending_seq = 0;  // sequence of the command handed to the caller
+static uint16_t user_id[4];      // firmware fingerprint, see esp_link.h
+
+// Read one word of configuration space (0x8000 + addr)
+static uint16_t config_read(uint8_t addr)
+{
+    uint16_t v;
+    EEADRH = 0;
+    EEADRL = addr;
+    EECON1bits.CFGS = 1;
+    EECON1bits.EEPGD = 1;
+    EECON1bits.RD = 1;
+    NOP();
+    NOP();
+    v = (uint16_t)(((uint16_t)EEDATH << 8) | EEDATL);
+    EECON1bits.CFGS = 0;
+    EECON1bits.EEPGD = 0;
+    return v;
+}
+
+void esp_link_init(void)
+{
+    uint8_t i;
+    for (i = 0; i < 4; i++) user_id[i] = config_read(i);
+}
 
 uint8_t esp_link_exchange(const esp_status_t *st, esp_cmd_t *cmd)
 {
@@ -28,7 +52,11 @@ uint8_t esp_link_exchange(const esp_status_t *st, esp_cmd_t *cmd)
     tx[11] = (uint8_t)(st->l_nh >> 8);
     tx[12] = (uint8_t)st->c_pf;
     tx[13] = (uint8_t)(st->c_pf >> 8);
-    tx[14] = 0;
+    for (i = 0; i < 4; i++) {
+        tx[14 + 2 * i] = (uint8_t)user_id[i];
+        tx[15 + 2 * i] = (uint8_t)(user_id[i] >> 8);
+    }
+    tx[22] = st->disp_type;
     sum = 0;
     for (i = 0; i < ESP_STATUS_LEN - 1; i++) sum += tx[i];
     tx[ESP_STATUS_LEN - 1] = (uint8_t)(0u - sum);

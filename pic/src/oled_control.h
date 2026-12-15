@@ -11,6 +11,10 @@ void dysp_on(void);
 void dysp_off(void);
 void led_wr_str(uint8_t col, uint8_t pos, const char *str, uint8_t leng);
 
+// While non-zero, led_wr_str() draws nothing: an ESP32 message is on the
+// screen. The message code clears it around its own drawing.
+extern uint8_t led_hold;
+
 // Soft I2C master. The bus is only driven when an I2C display type is set
 // in EEPROM cell 1 (type 0 uses RB6/RB7 for a two-colour LED instead).
 void Soft_I2C_Init(void);

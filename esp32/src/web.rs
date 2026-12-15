@@ -1,43 +1,47 @@
-//! HTTP server: status page, JSON status, and command endpoint.
+//! HTTP server: status page, JSON status, commands, the PIC programmer,
+//! the stored PIC firmware (automatic update) and Wi-Fi setup.
 
 use std::time::Duration;
 
 use anyhow::Result;
-use esp_idf_svc::http::server::{Configuration, EspHttpServer};
+use esp_idf_svc::http::server::{Configuration, EspHttpConnection, EspHttpServer, Request};
 use esp_idf_svc::http::Method;
 use esp_idf_svc::io::Write;
+use esp_idf_svc::nvs::EspDefaultNvsPartition;
 
-use crate::hex::Image;
+use crate::hex::{self, Image};
 use crate::icsp::Options;
 use crate::link::{flags, Command};
-use crate::{PicJob, SharedRef};
+use crate::{store, wifi, PicJob, SharedRef};
 
 /// Largest hex upload accepted (a full PIC16F1938 image is about 90 kB).
 const MAX_HEX: usize = 160 * 1024;
+/// Largest Wi-Fi form accepted.
+const MAX_FORM: usize = 512;
 
-/// The PIC is "online" if a status frame arrived within this time.
-const ONLINE_TIMEOUT: Duration = Duration::from_secs(3);
+type Req<'r, 'c> = Request<&'r mut EspHttpConnection<'c>>;
 
-pub fn start(shared: SharedRef) -> Result<EspHttpServer<'static>> {
+fn reply(req: Req, code: u16, ctype: &str, body: &str) -> Result<()> {
+    req.into_response(code, None, &[("Content-Type", ctype)])?.write_all(body.as_bytes())?;
+    Ok(())
+}
+
+fn reply_json(req: Req, code: u16, body: &str) -> Result<()> {
+    reply(req, code, "application/json", body)
+}
+
+pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpServer<'static>> {
     let mut server = EspHttpServer::new(&Configuration {
-        stack_size: 8192,
+        stack_size: 10240,
+        max_uri_handlers: 16,
         ..Default::default()
     })?;
 
-    server.fn_handler("/", Method::Get, |req| -> Result<()> {
-        req.into_response(200, None, &[("Content-Type", "text/html; charset=utf-8")])?
-            .write_all(INDEX_HTML.as_bytes())?;
-        Ok(())
-    })?;
+    server.fn_handler("/", Method::Get, |req| reply(req, 200, "text/html; charset=utf-8", INDEX_HTML))?;
 
     {
         let shared = shared.clone();
-        server.fn_handler("/api/status", Method::Get, move |req| -> Result<()> {
-            let json = status_json(&shared);
-            req.into_response(200, None, &[("Content-Type", "application/json")])?
-                .write_all(json.as_bytes())?;
-            Ok(())
-        })?;
+        server.fn_handler("/api/status", Method::Get, move |req| reply_json(req, 200, &status_json(&shared)))?;
     }
 
     {
@@ -48,21 +52,18 @@ pub fn start(shared: SharedRef) -> Result<EspHttpServer<'static>> {
                 Some(cmd) => {
                     shared.lock().unwrap().outbox.push(cmd);
                     log::info!("queued {cmd:?}");
-                    req.into_response(200, None, &[("Content-Type", "application/json")])?
-                        .write_all(b"{\"ok\":true}")?;
+                    reply_json(req, 200, "{\"ok\":true}")
                 }
-                None => {
-                    req.into_response(400, None, &[("Content-Type", "application/json")])?
-                        .write_all(b"{\"ok\":false,\"error\":\"unknown command\"}")?;
-                }
+                None => reply_json(req, 400, &error_json("unknown command")),
             }
-            Ok(())
         })?;
     }
 
+    // ---- PIC programmer
+
     {
         let shared = shared.clone();
-        server.fn_handler("/api/pic/status", Method::Get, move |req| -> Result<()> {
+        server.fn_handler("/api/pic/status", Method::Get, move |req| {
             let json = {
                 let s = shared.lock().unwrap();
                 format!(
@@ -72,54 +73,196 @@ pub fn start(shared: SharedRef) -> Result<EspHttpServer<'static>> {
                     s.pic.progress
                 )
             };
-            req.into_response(200, None, &[("Content-Type", "application/json")])?
-                .write_all(json.as_bytes())?;
-            Ok(())
+            reply_json(req, 200, &json)
         })?;
     }
 
     {
         let shared = shared.clone();
-        server.fn_handler("/api/pic/identify", Method::Post, move |req| -> Result<()> {
+        server.fn_handler("/api/pic/identify", Method::Post, move |req| {
             let (code, body) = queue_job(&shared, PicJob::Identify);
-            req.into_response(code, None, &[("Content-Type", "application/json")])?
-                .write_all(body.as_bytes())?;
-            Ok(())
+            reply_json(req, code, &body)
         })?;
     }
 
     {
         let shared = shared.clone();
-        server.fn_handler("/api/pic/program", Method::Post, move |mut req| -> Result<()> {
+        server.fn_handler("/api/pic/program", Method::Post, move |mut req| {
             let write_eeprom = query_param(req.uri(), "eeprom").is_some_and(|v| v == "1");
-            let len: usize = req.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let (code, body) = if len == 0 || len > MAX_HEX {
-                (413, error_json(&format!("send the .hex file as the request body (max {MAX_HEX} bytes)")))
-            } else {
-                let mut data = vec![0u8; len];
-                let mut got = 0;
-                while got < len {
-                    let n = req.read(&mut data[got..])?;
-                    if n == 0 {
-                        break;
-                    }
-                    got += n;
-                }
-                match std::str::from_utf8(&data[..got]).map_err(|_| "file is not text".to_string()).and_then(Image::parse) {
-                    Err(e) => (400, error_json(&format!("bad hex file: {e}"))),
-                    Ok(img) => {
-                        drop(data);
-                        queue_job(&shared, PicJob::Program(Box::new(img), Options { write_eeprom }))
-                    }
+            let (code, body) = match read_hex(&mut req) {
+                Err((code, e)) => (code, error_json(&e)),
+                Ok(mut img) => {
+                    img.stamp(); // so the PIC reports which firmware it runs
+                    queue_job(&shared, PicJob::Program(Box::new(img), Options { write_eeprom }))
                 }
             };
-            req.into_response(code, None, &[("Content-Type", "application/json")])?
-                .write_all(body.as_bytes())?;
-            Ok(())
+            reply_json(req, code, &body)
+        })?;
+    }
+
+    // ---- Stored firmware for automatic update
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/pic/firmware", Method::Get, move |req| reply_json(req, 200, &firmware_json(&shared)))?;
+    }
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/pic/firmware", Method::Post, move |mut req| {
+            let img = match read_hex(&mut req) {
+                Ok(img) => img,
+                Err((code, e)) => return reply_json(req, code, &error_json(&e)),
+            };
+            if let Err(e) = store::save(&img) {
+                return reply_json(req, 500, &error_json(&format!("could not store the image: {e}")));
+            }
+            let (fp, words) = (img.fingerprint(), img.prog_end);
+            drop(img);
+            log::info!("stored PIC firmware {fp:014X}");
+            {
+                let mut s = shared.lock().unwrap();
+                s.fw.stored = Some((fp, words));
+                s.fw.attempted = false;
+                s.fw.silent_checked = false;
+                s.fw.announced = None;
+                s.fw.note = if s.pic_fp() == Some(fp) {
+                    "stored; the PIC already runs this firmware".into()
+                } else {
+                    "stored; the PIC will be updated when there is no RF".into()
+                };
+            }
+            reply_json(req, 200, &firmware_json(&shared))
+        })?;
+    }
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/pic/firmware", Method::Delete, move |req| {
+            if let Err(e) = store::clear() {
+                return reply_json(req, 500, &error_json(&e.to_string()));
+            }
+            {
+                let mut s = shared.lock().unwrap();
+                s.fw.stored = None;
+                s.fw.announced = None;
+                s.fw.note = "no firmware stored: automatic update off".into();
+            }
+            reply_json(req, 200, &firmware_json(&shared))
+        })?;
+    }
+
+    // ---- Wi-Fi
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/wifi", Method::Get, move |req| {
+            let json = {
+                let s = shared.lock().unwrap();
+                format!(
+                    "{{\"mode\":\"{}\",\"ssid\":\"{}\",\"ip\":{},\"saved\":{},\"setup_ssid\":\"{}\"}}",
+                    s.wifi.mode,
+                    json_escape(&s.wifi.ssid),
+                    s.wifi.ip.map(|i| format!("\"{i}\"")).unwrap_or_else(|| "null".into()),
+                    s.wifi.saved,
+                    wifi::SETUP_SSID
+                )
+            };
+            reply_json(req, 200, &json)
+        })?;
+    }
+
+    {
+        let nvs = nvs.clone();
+        server.fn_handler("/api/wifi", Method::Post, move |mut req| {
+            let len: usize = req.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if len == 0 || len > MAX_FORM {
+                return reply_json(req, 400, &error_json("send ssid and psk as a form"));
+            }
+            let mut body = vec![0u8; len];
+            let mut got = 0;
+            while got < len {
+                let n = req.read(&mut body[got..])?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            let body = String::from_utf8_lossy(&body[..got]).into_owned();
+            let ssid = form_value(&body, "ssid").unwrap_or_default();
+            let psk = form_value(&body, "psk").unwrap_or_default();
+            match wifi::save_creds(&nvs, ssid.trim(), &psk) {
+                Err(e) => reply_json(req, 400, &error_json(&e.to_string())),
+                Ok(()) => {
+                    log::info!("Wi-Fi network set to '{}', restarting", ssid.trim());
+                    reply_json(req, 200, "{\"ok\":true,\"restart\":true}")?;
+                    restart_soon();
+                    Ok(())
+                }
+            }
+        })?;
+    }
+
+    {
+        server.fn_handler("/api/wifi/forget", Method::Post, move |req| match wifi::forget_creds(&nvs) {
+            Err(e) => reply_json(req, 500, &error_json(&e.to_string())),
+            Ok(()) => {
+                log::info!("saved Wi-Fi network forgotten, restarting");
+                reply_json(req, 200, "{\"ok\":true,\"restart\":true}")?;
+                restart_soon();
+                Ok(())
+            }
         })?;
     }
 
     Ok(server)
+}
+
+/// Restart after the reply has had time to reach the browser.
+fn restart_soon() {
+    let _ = std::thread::Builder::new().stack_size(2048).spawn(|| {
+        std::thread::sleep(Duration::from_millis(1000));
+        esp_idf_svc::hal::reset::restart();
+    });
+}
+
+/// Parse an uploaded .hex file line by line, 1 kB at a time.
+fn read_hex(req: &mut Req) -> Result<Image, (u16, String)> {
+    let len: usize = req.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if len == 0 || len > MAX_HEX {
+        return Err((413, format!("send the .hex file as the request body (max {MAX_HEX} bytes)")));
+    }
+    let bad = |e: String| (400u16, format!("bad hex file: {e}"));
+    let mut parser = hex::Parser::new();
+    let mut chunk = [0u8; 1024];
+    let mut line: Vec<u8> = Vec::with_capacity(96);
+    let mut got = 0;
+    let mut done = false;
+    while got < len {
+        let n = req.read(&mut chunk).map_err(|e| (400u16, format!("upload failed: {e:?}")))?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                if !done {
+                    let s = std::str::from_utf8(&line).map_err(|_| bad("file is not text".into()))?;
+                    done = parser.line(s).map_err(bad)?;
+                }
+                line.clear();
+            } else if line.len() < 600 {
+                line.push(b);
+            } else {
+                return Err(bad("line too long".into()));
+            }
+        }
+    }
+    if !done && !line.is_empty() {
+        let s = std::str::from_utf8(&line).map_err(|_| bad("file is not text".into()))?;
+        parser.line(s).map_err(bad)?;
+    }
+    parser.finish().map_err(bad)
 }
 
 fn queue_job(shared: &SharedRef, job: PicJob) -> (u16, String) {
@@ -132,6 +275,25 @@ fn queue_job(shared: &SharedRef, job: PicJob) -> (u16, String) {
     s.pic.msg = "waiting for the bus".into();
     s.pic.progress = 0;
     (202, "{\"ok\":true}".into())
+}
+
+fn fp_json(fp: Option<u64>) -> String {
+    fp.map(|f| format!("\"{f:014X}\"")).unwrap_or_else(|| "null".into())
+}
+
+fn firmware_json(shared: &SharedRef) -> String {
+    let s = shared.lock().unwrap();
+    let stored = s.fw.stored.map(|(fp, _)| fp);
+    let pic = if s.online() { s.pic_fp() } else { None };
+    format!(
+        "{{\"ok\":true,\"stored\":{},\"words\":{},\"pic\":{},\"online\":{},\"up_to_date\":{},\"note\":\"{}\"}}",
+        fp_json(stored),
+        s.fw.stored.map(|(_, w)| w).unwrap_or(0),
+        fp_json(pic),
+        s.online(),
+        stored.is_some() && stored == pic,
+        json_escape(&s.fw.note)
+    )
 }
 
 fn error_json(msg: &str) -> String {
@@ -157,6 +319,37 @@ fn query_param<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// Value of `key` in an application/x-www-form-urlencoded body, decoded.
+fn form_value(body: &str, key: &str) -> Option<String> {
+    body.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (url_decode(k) == key).then(|| url_decode(v))
+    })
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_cmd(uri: &str) -> Option<Command> {
     let on = || query_param(uri, "on").map(|v| v == "1" || v == "true");
     match query_param(uri, "c")? {
@@ -176,16 +369,16 @@ fn parse_cmd(uri: &str) -> Option<Command> {
 
 fn status_json(shared: &SharedRef) -> String {
     let s = shared.lock().unwrap();
-    let online = s.last_rx.map(|t| t.elapsed() < ONLINE_TIMEOUT).unwrap_or(false);
+    let online = s.online();
     let pending = s.outbox.pending().map(|c| format!("\"{c:?}\"")).unwrap_or_else(|| "null".into());
     match s.status {
-        None => format!("{{\"online\":false,\"pending\":{pending}}}"),
+        None => format!("{{\"online\":false,\"pending\":{pending},\"disp_type\":{}}}", s.disp_type),
         Some(st) => format!(
             concat!(
                 "{{\"online\":{},\"pending\":{},\"power_w\":{:.1},\"swr\":{:.2},",
                 "\"l_uh\":{:.2},\"c_pf\":{},\"ind\":{},\"cap\":{},\"sw\":{},",
                 "\"auto\":{},\"bypass\":{},\"tuning\":{},\"overload\":{},",
-                "\"test\":{},\"display\":{}}}"
+                "\"test\":{},\"display\":{},\"disp_type\":{},\"pic_fp\":{}}}"
             ),
             online,
             pending,
@@ -202,6 +395,8 @@ fn status_json(shared: &SharedRef) -> String {
             st.has(flags::OVERLOAD),
             st.has(flags::TEST),
             st.has(flags::DISPLAY_ON),
+            s.disp_type,
+            fp_json(s.pic_fp()),
         ),
     }
 }
@@ -221,7 +416,9 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  button{flex:1;padding:.7rem;font-size:1rem;border:0;border-radius:.5rem;background:#2a5;color:#fff}
  button.off{background:#444} button.warn{background:#a52}
  #st{font-size:.85rem;color:#aaa} .bad{color:#f66!important}
- details{margin-top:1rem} .mono{font-family:monospace;font-size:.85rem} input[type=range]{width:100%}
+ details{margin-top:1rem} summary{cursor:pointer} .mono{font-family:monospace;font-size:.85rem}
+ input[type=range]{width:100%} input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:.5rem;font-size:1rem}
+ h3{font-size:1rem;margin:1rem 0 .3rem} .note{font-size:.85rem;color:#aaa}
 </style></head><body>
 <h1>ATU-100 <span id="st">connecting…</span></h1>
 <div class="grid">
@@ -244,14 +441,31 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  <p><label><input type="checkbox" id="sw"> C on output side</label></p>
  <button onclick="cmd('set','&ind='+ind.value+'&cap='+cap.value+'&sw='+(sw.checked?1:0))">Set</button>
 </details>
-<details><summary>PIC firmware</summary>
+<details id="fwd"><summary>PIC firmware</summary>
+ <p class="mono" id="fws">–</p>
  <p><input type="file" id="hexf" accept=".hex"></p>
+ <h3>Automatic update</h3>
+ <p class="note">The stored file is programmed into the PIC whenever the PIC runs different firmware, after 5 s with no RF. The tuner's display shows "PIC update" first. Settings in EEPROM are kept.</p>
+ <div class="row">
+  <button onclick="store()">Store for auto-update</button>
+  <button class="off" onclick="unstore()">Remove stored</button>
+ </div>
+ <h3>Program now</h3>
  <p><label><input type="checkbox" id="eep"> Also write EEPROM (replaces saved settings)</label></p>
  <div class="row">
   <button class="off" onclick="pic('identify')">Read chip ID</button>
   <button class="warn" onclick="program()">Program PIC</button>
  </div>
  <p id="pst" class="mono">–</p>
+</details>
+<details id="wfd"><summary>Wi-Fi</summary>
+ <p class="mono" id="wfs">–</p>
+ <form id="wff" onsubmit="return savewifi()">
+  <p><input type="text" name="ssid" id="ssid" placeholder="Network name" maxlength="32" autocomplete="off"></p>
+  <p><input type="password" name="psk" id="psk" placeholder="Password (empty for an open network)" maxlength="63"></p>
+  <div class="row"><button type="submit">Save and restart</button><button type="button" class="off" onclick="forget()">Forget saved</button></div>
+ </form>
+ <p class="note">If the network cannot be joined, the tuner opens the access point "ATU-100" (no password): join it and browse to http://192.168.71.1/.</p>
 </details>
 <script>
 let S={};
@@ -281,7 +495,7 @@ async function pic(what,body){
 async function program(){
  const f=hexf.files[0]; if(!f){alert('Choose the .hex file first');return;}
  if(!confirm('Erase and reprogram the PIC with '+f.name+'?'+(eep.checked?'\nThe EEPROM (saved settings) will be overwritten.':'')))return;
- pic('program?eeprom='+(eep.checked?1:0),await f.text());
+ pic('program?eeprom='+(eep.checked?1:0),f);
 }
 let pt=null;
 async function picpoll(){
@@ -289,7 +503,42 @@ async function picpoll(){
  $('pst').className=j.state=='error'?'bad':'';
  $('pst').textContent=j.state+(j.msg?': '+j.msg:'')+(j.state=='busy'?' ('+j.progress+'%)':'');
  clearTimeout(pt); if(j.state=='busy'||j.state=='queued')pt=setTimeout(picpoll,500);
+ fwshow(await (await fetch('/api/pic/firmware')).json());
 }
-poll();setInterval(poll,1000);picpoll();
+function fwshow(j){
+ const e=$('fws');
+ if(!j.ok){e.textContent=j.error;e.className='mono bad';return;}
+ e.className='mono';
+ e.textContent='stored: '+(j.stored||'none')+'\nPIC: '+(j.pic||(j.online?'unknown (old firmware)':'offline'))+
+  (j.stored&&j.pic?(j.up_to_date?'  (up to date)':'  (update pending)'):'')+(j.note?'\n'+j.note:'');
+ e.style.whiteSpace='pre-line';
+}
+async function store(){
+ const f=hexf.files[0]; if(!f){alert('Choose the .hex file first');return;}
+ $('fws').textContent='uploading…';
+ fwshow(await (await fetch('/api/pic/firmware',{method:'POST',body:f})).json());
+}
+async function unstore(){
+ if(!confirm('Remove the stored firmware? Automatic updates stop.'))return;
+ fwshow(await (await fetch('/api/pic/firmware',{method:'DELETE'})).json());
+}
+async function wifishow(){
+ const j=await (await fetch('/api/wifi')).json();
+ $('wfs').textContent=(j.mode=='setup'?'setup access point '+j.setup_ssid+(j.ssid?', still trying '+j.ssid:''):
+  j.mode=='client'?'connected to '+j.ssid:j.mode)+(j.ip?' — '+j.ip:'')+(j.saved?' (saved here)':' (built in)');
+ if(j.mode=='setup')$('wfd').open=true;
+}
+async function savewifi(){
+ const body=new URLSearchParams(new FormData($('wff')));
+ const j=await (await fetch('/api/wifi',{method:'POST',body})).json();
+ $('wfs').textContent=j.ok?'saved: the tuner restarts and joins '+$('ssid').value+'. Its new address is shown on the tuner\'s display.':j.error;
+ return false;
+}
+async function forget(){
+ if(!confirm('Forget the saved network and restart?'))return;
+ const j=await (await fetch('/api/wifi/forget',{method:'POST'})).json();
+ $('wfs').textContent=j.ok?'forgotten: restarting':j.error;
+}
+poll();setInterval(poll,1000);picpoll();wifishow();
 </script></body></html>
 "##;

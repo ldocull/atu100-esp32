@@ -3,34 +3,38 @@
 //!
 //! - I2C slave at 0x42 on the tuner's display bus (GPIO21 SDA, GPIO22 SCL,
 //!   behind BSS138 level shifters): receives status from the PIC16F1938
-//!   and hands it commands.
+//!   and hands it commands, including text for the tuner's display.
 //! - The same two lines are the PIC's ICSPDAT/ICSPCLK: the ESP32 can
 //!   reprogram the PIC (GPIO25 VPP_EN, GPIO26 MCLR_RST, GPIO27 OLED_ISO).
-//! - Wi-Fi + web page at http://<ip>/ with JSON at /api/status, commands at
-//!   POST /api/cmd?c=..., and PIC programming at /api/pic/*.
+//! - PIC firmware uploaded to /api/pic/firmware is kept in flash and
+//!   programmed into the PIC automatically whenever the PIC's firmware
+//!   fingerprint differs (and no RF is present).
+//! - Wi-Fi with a setup access point; the IP address is shown on the
+//!   tuner's display. Web page at http://<ip>/.
 
 mod hex;
 mod icsp;
 mod link;
+mod oled;
+mod store;
 mod web;
+mod wifi;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
-use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::hal::gpio::{AnyIOPin, AnyOutputPin, IOPin, Output, OutputPin, PinDriver};
 use esp_idf_svc::hal::i2c::{I2cSlaveConfig, I2cSlaveDriver, I2C0};
 use esp_idf_svc::hal::prelude::*;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use esp_idf_svc::wifi::{
-    AccessPointConfiguration, AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi,
-};
+use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 use log::{info, warn};
 
 use icsp::{Control, Icsp};
 use link::{Outbox, Status};
+use wifi::WifiInfo;
 
 #[toml_cfg::toml_config]
 pub struct Config {
@@ -42,17 +46,36 @@ pub struct Config {
     hostname: &'static str,
 }
 
-/// State shared between the I2C task and the web server.
+/// The PIC is "online" if a status frame arrived within this time.
+pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(3);
+/// No RF and no tune for this long before an automatic update.
+const QUIET_BEFORE_FLASH: Duration = Duration::from_secs(5);
+/// With no word from the PIC this long after boot, look at it over ICSP.
+const SILENT_CHECK_AFTER: Duration = Duration::from_secs(12);
+/// How long the "updating" message gets on the display before the PIC is reset.
+const ANNOUNCE_TIME: Duration = Duration::from_secs(3);
+
+/// State shared between the link task, the web server and main.
 pub struct Shared {
     pub status: Option<Status>,
     pub last_rx: Option<Instant>,
     pub outbox: Outbox,
     pub pic: PicState,
+    pub fw: FwState,
+    pub wifi: WifiInfo,
+    /// set by the link task when the PIC starts talking; main shows the IP
+    pub link_up: bool,
+    /// since when there has been no RF and no tune
+    pub quiet_since: Option<Instant>,
+    /// display type the PIC reported (EEPROM cell 1)
+    pub disp_type: u8,
 }
 
 pub enum PicJob {
     Identify,
     Program(Box<hex::Image>, icsp::Options),
+    /// Compare the PIC with the stored image; program it if they differ.
+    Auto,
 }
 
 /// PIC programmer state, as shown at /api/pic/status.
@@ -62,6 +85,42 @@ pub struct PicState {
     pub state: &'static str,
     pub msg: String,
     pub progress: u8,
+}
+
+/// Stored firmware and automatic update state.
+#[derive(Default)]
+pub struct FwState {
+    /// fingerprint and size (words) of the image stored in flash
+    pub stored: Option<(u64, usize)>,
+    /// an automatic update ran (or was skipped) for this image since boot
+    pub attempted: bool,
+    /// the PIC was checked over ICSP because it does not talk
+    pub silent_checked: bool,
+    /// the "updating" message went to the display at this time
+    pub announced: Option<Instant>,
+    /// what the automatic updater is doing, for the web page
+    pub note: String,
+}
+
+impl Shared {
+    pub fn online(&self) -> bool {
+        self.last_rx.is_some_and(|t| t.elapsed() < ONLINE_TIMEOUT)
+    }
+
+    /// Fingerprint of the firmware in the PIC, from its status frames.
+    pub fn pic_fp(&self) -> Option<u64> {
+        self.status.and_then(|s| s.user_id).map(hex::user_ids_to_fp)
+    }
+
+    /// Show the Wi-Fi state on the tuner's display.
+    pub fn announce_wifi(&mut self, secs: u8) {
+        if self.wifi.mode.is_empty() || self.wifi.mode == "connecting" {
+            return;
+        }
+        let lines = wifi::display_lines(&self.wifi, self.disp_type);
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        self.outbox.push_text(&refs, secs);
+    }
 }
 
 /// Everything on the PROG header, owned by the link task.
@@ -83,11 +142,26 @@ fn main() -> Result<()> {
     let sysloop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
 
+    let mut fw = FwState::default();
+    match store::load() {
+        Ok(Some(img)) => {
+            fw.stored = Some((img.fingerprint(), img.prog_end));
+            info!("stored PIC firmware {:014X}", img.fingerprint());
+        }
+        Ok(None) => info!("no PIC firmware stored"),
+        Err(e) => warn!("stored PIC firmware: {e}"),
+    }
+
     let shared: SharedRef = Arc::new(Mutex::new(Shared {
         status: None,
         last_rx: None,
         outbox: Outbox::new(),
         pic: PicState { job: None, state: "idle", msg: String::new(), progress: 0 },
+        fw,
+        wifi: WifiInfo { mode: "connecting", ..Default::default() },
+        link_up: false,
+        quiet_since: None,
+        disp_type: 2,
     }));
 
     // ---- PROG header: control outputs first, in their safe state
@@ -104,65 +178,74 @@ fn main() -> Result<()> {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("pic-link".into())
-            .stack_size(8 * 1024)
+            .stack_size(12 * 1024)
             .spawn(move || link_task(bus, shared))?;
     }
 
     // ---- Wi-Fi
-    let mut wifi = BlockingWifi::wrap(EspWifi::new(p.modem, sysloop.clone(), Some(nvs))?, sysloop)?;
-    let cfg = CONFIG;
-    if cfg.wifi_ssid.is_empty() {
-        wifi.set_configuration(&Configuration::AccessPoint(AccessPointConfiguration {
-            ssid: "ATU-100".try_into().unwrap(),
-            auth_method: AuthMethod::None,
-            channel: 6,
-            ..Default::default()
-        }))?;
-        wifi.start()?;
-        wifi.wait_netif_up()?;
-        info!("Access point 'ATU-100' up: http://192.168.71.1/");
-    } else {
-        wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-            ssid: cfg.wifi_ssid.try_into().map_err(|_| anyhow::anyhow!("SSID too long"))?,
-            password: cfg.wifi_psk.try_into().map_err(|_| anyhow::anyhow!("password too long"))?,
-            auth_method: if cfg.wifi_psk.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
-            ..Default::default()
-        }))?;
-        let host = std::ffi::CString::new(cfg.hostname)?;
-        esp_idf_svc::sys::esp!(unsafe {
-            esp_idf_svc::sys::esp_netif_set_hostname(wifi.wifi().sta_netif().handle(), host.as_ptr())
-        })?;
-        wifi.start()?;
-        loop {
-            match wifi.connect() {
-                Ok(()) => break,
-                Err(e) => {
-                    warn!("Wi-Fi connect failed ({e}), retrying");
-                    std::thread::sleep(Duration::from_secs(5));
-                }
-            }
-        }
-        wifi.wait_netif_up()?;
-        let ip = wifi.wifi().sta_netif().get_ip_info()?.ip;
-        info!("Wi-Fi connected: http://{ip}/");
+    let mut wifi = BlockingWifi::wrap(EspWifi::new(p.modem, sysloop.clone(), Some(nvs.clone()))?, sysloop)?;
+    let creds = wifi::load_creds(&nvs);
+    let info = wifi::start(&mut wifi, creds.as_ref())?;
+    {
+        let mut s = shared.lock().unwrap();
+        s.wifi = info;
+        s.announce_wifi(15);
     }
 
     // ---- Web server (must stay alive)
-    let _server = web::start(shared.clone())?;
+    let _server = web::start(shared.clone(), nvs.clone())?;
 
-    // Keep main alive; reconnect Wi-Fi if it drops.
+    // ---- Keep Wi-Fi up, and keep the display informed
+    let mut last_try = Instant::now();
+    let mut last_setup_msg = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_secs(10));
-        if !cfg.wifi_ssid.is_empty() && !wifi.is_connected().unwrap_or(false) {
-            warn!("Wi-Fi lost, reconnecting");
-            let _ = wifi.connect();
+        std::thread::sleep(Duration::from_secs(1));
+        let mode = shared.lock().unwrap().wifi.mode;
+        match mode {
+            "client" => {
+                if !wifi.is_connected().unwrap_or(false) && last_try.elapsed() > Duration::from_secs(10) {
+                    last_try = Instant::now();
+                    warn!("Wi-Fi lost, reconnecting");
+                    if wifi.connect().is_ok() && wifi.wait_netif_up().is_ok() {
+                        let ip = wifi.wifi().sta_netif().get_ip_info().ok().map(|i| i.ip);
+                        let mut s = shared.lock().unwrap();
+                        if ip.is_some() && ip != s.wifi.ip {
+                            s.wifi.ip = ip;
+                            s.announce_wifi(15);
+                        }
+                    }
+                }
+            }
+            "setup" => {
+                // keep trying the configured network; restart cleanly once it answers
+                let has_net = !shared.lock().unwrap().wifi.ssid.is_empty();
+                if has_net && last_try.elapsed() > Duration::from_secs(30) {
+                    last_try = Instant::now();
+                    if wifi.connect().is_ok() {
+                        info!("network reachable again: restarting in normal mode");
+                        std::thread::sleep(Duration::from_millis(500));
+                        esp_idf_svc::hal::reset::restart();
+                    }
+                }
+                if last_setup_msg.elapsed() > Duration::from_secs(60) {
+                    last_setup_msg = Instant::now();
+                    shared.lock().unwrap().announce_wifi(20);
+                }
+            }
+            _ => {}
+        }
+        let mut s = shared.lock().unwrap();
+        if s.link_up {
+            s.link_up = false;
+            s.announce_wifi(15);
         }
     }
 }
 
 fn link_task(mut bus: Bus, shared: SharedRef) {
+    let boot = Instant::now();
     loop {
-        if let Err(e) = run_i2c(&mut bus, &shared) {
+        if let Err(e) = run_i2c(&mut bus, &shared, boot) {
             warn!("I2C slave error: {e}");
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -174,7 +257,7 @@ fn link_task(mut bus: Bus, shared: SharedRef) {
 }
 
 /// Serve the PIC as an I2C slave until a programmer job is queued.
-fn run_i2c(bus: &mut Bus, shared: &SharedRef) -> Result<()> {
+fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
     let i2c_cfg = I2cSlaveConfig::new()
         .rx_buffer_length(256)
         .tx_buffer_length(64)
@@ -182,17 +265,27 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef) -> Result<()> {
         .scl_enable_pullup(false);
     let mut slave = I2cSlaveDriver::new(&mut bus.i2c, &mut bus.sda, &mut bus.scl, link::I2C_ADDR, &i2c_cfg)?;
     let mut buf: Vec<u8> = Vec::with_capacity(128);
-    let mut chunk = [0u8; 32];
+    let mut chunk = [0u8; link::STATUS_LEN_V2];
+    let mut last_check = Instant::now();
 
-    // Offer an initial NOP frame so the PIC syncs its sequence number.
+    // Offer an initial frame so the PIC syncs its sequence number.
     let first = shared.lock().unwrap().outbox.frame();
     let _ = slave.write(&first, 10);
 
     loop {
+        if last_check.elapsed() > Duration::from_millis(500) {
+            last_check = Instant::now();
+            let mut s = shared.lock().unwrap();
+            if let Some(job) = auto_update_check(&mut s, boot) {
+                s.pic.job = Some(job);
+                s.pic.state = "queued";
+                s.pic.msg = "automatic update".into();
+            }
+        }
         if shared.lock().unwrap().pic.job.is_some() {
             return Ok(()); // dropping the driver frees the pins for ICSP
         }
-        match slave.read(&mut chunk, 10) {
+        match slave.read(&mut chunk, 5) {
             Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
             _ => continue,
         }
@@ -200,6 +293,17 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef) -> Result<()> {
 
         let frame = {
             let mut s = shared.lock().unwrap();
+            if !s.online() {
+                s.link_up = true; // PIC (re)started talking
+            }
+            if st.busy() {
+                s.quiet_since = None;
+            } else if s.quiet_since.is_none() {
+                s.quiet_since = Some(Instant::now());
+            }
+            if let Some(t) = st.disp_type {
+                s.disp_type = t;
+            }
             s.outbox.on_status(&st);
             s.status = Some(st);
             s.last_rx = Some(Instant::now());
@@ -217,6 +321,50 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef) -> Result<()> {
     }
 }
 
+/// Decide whether to start an automatic update (or an ICSP look at a
+/// silent PIC). Called twice a second from the link task.
+fn auto_update_check(s: &mut Shared, boot: Instant) -> Option<PicJob> {
+    if s.pic.job.is_some() || s.pic.state == "busy" {
+        return None;
+    }
+    if !s.online() {
+        // Never heard from the PIC: blank, old firmware without the link,
+        // or crashed. Look at it once over ICSP.
+        if s.last_rx.is_none() && !s.fw.silent_checked && boot.elapsed() > SILENT_CHECK_AFTER {
+            s.fw.silent_checked = true;
+            s.fw.note = "PIC not talking: checking it over ICSP".into();
+            return Some(PicJob::Auto);
+        }
+        return None;
+    }
+    let (fp, _) = s.fw.stored?;
+    if s.fw.attempted {
+        return None;
+    }
+    if s.pic_fp() == Some(fp) {
+        s.fw.attempted = true;
+        s.fw.note = "PIC firmware matches the stored image".into();
+        return None;
+    }
+    if !s.quiet_since.is_some_and(|t| t.elapsed() >= QUIET_BEFORE_FLASH) {
+        s.fw.announced = None;
+        s.fw.note = "update waiting: no RF and no tune for 5 s first".into();
+        return None;
+    }
+    match s.fw.announced {
+        None => {
+            s.fw.announced = Some(Instant::now());
+            s.fw.note = "updating the PIC".into();
+            let big = matches!(s.disp_type, 4 | 5);
+            let lines: &[&str] = if big { &["PIC update", "Do not", "transmit"] } else { &["PIC update", "Do not transmit"] };
+            s.outbox.push_text(lines, 60);
+            None
+        }
+        Some(t) if t.elapsed() >= ANNOUNCE_TIME || s.outbox.is_empty() => Some(PicJob::Auto),
+        Some(_) => None,
+    }
+}
+
 fn set_pic(shared: &SharedRef, state: &'static str, msg: String, progress: u8) {
     let mut s = shared.lock().unwrap();
     s.pic.state = state;
@@ -224,9 +372,18 @@ fn set_pic(shared: &SharedRef, state: &'static str, msg: String, progress: u8) {
     s.pic.progress = progress;
 }
 
+/// What to do once program mode has been left.
+enum After {
+    Nothing,
+    /// blank PIC and nothing stored: draw a hint on the OLED ourselves
+    DrawBlankHint(oled::DisplaySettings),
+}
+
 fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
+    let auto = matches!(job, PicJob::Auto);
     set_pic(shared, "busy", "entering program mode".into(), 0);
     let _ = bus.led.set_high();
+    let mut after = After::Nothing;
     let result = (|| -> Result<String> {
         let mut p = Icsp::enter(&mut bus.sda, &mut bus.scl, &mut bus.ctl)?;
         match job {
@@ -237,7 +394,13 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
                 } else {
                     format!("unexpected device ID 0x{id:04X}")
                 };
-                Ok(format!("{what}, CONFIG1 0x{:04X}, CONFIG2 0x{:04X}", cfg[0], cfg[1]))
+                let uid = p.read_user_ids();
+                Ok(format!(
+                    "{what}, CONFIG1 0x{:04X}, CONFIG2 0x{:04X}, firmware {:014X}",
+                    cfg[0],
+                    cfg[1],
+                    hex::user_ids_to_fp(uid)
+                ))
             }
             PicJob::Program(img, opt) => {
                 let sh = shared.clone();
@@ -248,6 +411,37 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
                     if opt.write_eeprom { " (EEPROM written)" } else { " (EEPROM kept)" }
                 ))
             }
+            PicJob::Auto => {
+                p.check_device()?;
+                let uid = p.read_user_ids();
+                let blank = uid.iter().all(|&w| w == hex::BLANK) && p.read_prog(1)[0] == hex::BLANK;
+                let eeprom = p.read_eeprom(16);
+                let eeprom_blank = eeprom.iter().all(|&b| b == 0xFF);
+                let stored = store::load()?;
+                shared.lock().unwrap().fw.attempted = true;
+                let Some(mut img) = stored else {
+                    if blank {
+                        if let Some(d) = oled::DisplaySettings::from_eeprom(&eeprom) {
+                            after = After::DrawBlankHint(d);
+                        }
+                        return Ok("the PIC is blank and no firmware is stored: upload one".into());
+                    }
+                    return Ok("no firmware stored to compare with".into());
+                };
+                if !blank && hex::user_ids_to_fp(uid) == img.fingerprint() {
+                    return Ok("PIC firmware already matches the stored image".into());
+                }
+                img.stamp();
+                let opt = icsp::Options { write_eeprom: eeprom_blank && img.has_eeprom() };
+                let sh = shared.clone();
+                let mut cb = move |m: &str, pc: u8| set_pic(&sh, "busy", m.into(), pc);
+                p.program(&img, &opt, &mut cb)?;
+                Ok(format!(
+                    "automatic update to {:014X} done{}",
+                    img.fingerprint(),
+                    if opt.write_eeprom { " (blank EEPROM: defaults written)" } else { " (EEPROM kept)" }
+                ))
+            }
         }
         // `p` drops here: Vpp off, PIC reset and released
     })();
@@ -256,15 +450,45 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
         let mut s = shared.lock().unwrap();
         s.status = None; // the PIC was reset; wait for fresh status
         s.last_rx = None;
+        s.quiet_since = None;
+        s.fw.announced = None;
+        s.outbox.clear();
+    }
+    if let After::DrawBlankHint(d) = after {
+        draw_blank_hint(bus, shared, d);
     }
     match result {
         Ok(msg) => {
             info!("PIC: {msg}");
+            if auto {
+                shared.lock().unwrap().fw.note = msg.clone();
+            }
             set_pic(shared, "ok", msg, 100);
         }
         Err(e) => {
             warn!("PIC programmer: {e}");
+            if auto {
+                shared.lock().unwrap().fw.note = format!("automatic update failed: {e}");
+            }
             set_pic(shared, "error", e.to_string(), 0);
         }
     }
+}
+
+/// Blank PIC: hold it in reset and draw where to upload firmware.
+fn draw_blank_hint(bus: &mut Bus, shared: &SharedRef, d: oled::DisplaySettings) {
+    let ip = shared.lock().unwrap().wifi.ip.map(|i| i.to_string()).unwrap_or_else(|| wifi::SETUP_IP.into());
+    let mode = shared.lock().unwrap().wifi.mode;
+    let url = format!("http://{ip}/");
+    let mut lines = vec!["PIC is blank.", "Upload its .hex at"];
+    lines.push(&url);
+    if mode == "setup" {
+        lines.push("(WiFi: ATU-100)");
+    }
+    let _ = bus.ctl.mclr_rst.set_high();
+    std::thread::sleep(Duration::from_millis(5));
+    if let Err(e) = oled::draw(&mut bus.i2c, &mut bus.sda, &mut bus.scl, d, &lines) {
+        warn!("OLED: {e}");
+    }
+    let _ = bus.ctl.mclr_rst.set_low();
 }

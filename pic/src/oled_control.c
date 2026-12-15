@@ -20,6 +20,7 @@ static uint8_t RS, RW, E, LED;
 static uint8_t led_addr, led_type;
 static uint8_t shift_line;
 static uint8_t oled_shift;
+uint8_t led_hold = 0;
 
 static void oled_init(void);
 static void send_command(uint8_t oled_command);
@@ -212,6 +213,7 @@ static void set_addressing(uint8_t pagenum, uint8_t c_start)
 void led_wr_str(uint8_t col, uint8_t pos, const char *str, uint8_t leng)
 {
     uint8_t i;
+    if (led_hold) return;
     if (led_type == 4 || led_type == 5) {
         oled_wr_str(pos, col, str, leng);                 // 128x64
     } else if (led_type == 2 || led_type == 3) {

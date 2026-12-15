@@ -26,9 +26,17 @@ ESP32 firmware and prints where the outputs are:
 The PIC16F1938 has no free pins (the hardware UART pins drive the
 Cap_47/Cap_10 relays), so the ESP32 joins the **display I2C bus**
 (RB6 = SCL, RB7 = SDA) as an I2C slave at address `0x42`. The OLED keeps
-working. Once per main-loop pass the PIC writes a 16-byte status frame and
-reads a 7-byte command frame back; see `pic/src/esp_link.h`. If no ESP32
-answers, the PIC carries on as normal.
+working. Once per main-loop pass the PIC writes a 24-byte status frame and
+reads a 7-byte command frame back; see `pic/src/esp_link.h` (protocol v2;
+the ESP32 still accepts the 16-byte v1 frames of older PIC firmware). If no
+ESP32 answers, the PIC carries on as normal.
+
+The status frame carries the PIC's four user ID words, which hold a
+fingerprint of the firmware it runs (stamped in by the ESP32 when it
+programs the PIC), and the display type. The ESP32 can also send up to four
+lines of text that the PIC shows on its display for a few seconds (the IP
+address, "PIC update", ...). The message goes away early on RF (10 W or
+more), a tune, or a button press.
 
 The link only runs when an I2C display type is set in EEPROM cell 1
 (type 0, the two-colour LED, uses RB6/RB7 as outputs).
@@ -64,15 +72,39 @@ One-time setup (already done on this PC): `cargo install espup ldproxy espflash`
 then `espup install --targets esp32`.
 
 1. Copy `esp32/cfg.toml.example` to `esp32/cfg.toml` and set your Wi-Fi
-   (leave the SSID empty for an open access point `ATU-100` at http://192.168.71.1/).
+   (or leave the SSID empty and set it up from a phone, see **Wi-Fi** below).
 2. Build: `ESP32: Build` task (`cargo build --release`). The first build
    downloads ESP-IDF and takes a while. Build output goes to `D:\atu-tgt`
    (set in `esp32/.cargo/config.toml`) because ESP-IDF fails on long
    Windows paths; that folder is safe to delete.
 3. Flash: `ESP32: Flash + monitor` task, which prints the IP address.
+   It writes the partition table from `esp32/partitions.csv` (named in
+   `esp32/espflash.toml`), which adds the 64 kB `pichex` partition for the
+   stored PIC firmware. **A board flashed before this table existed must be
+   flashed once over USB** this way; until then the firmware runs but cannot
+   store a PIC image. NVS (saved Wi-Fi) stays where it was, so it survives.
+
+### Wi-Fi
+
+Credentials saved from the web page win over the ones built in from
+`cfg.toml`. The ESP32 tries the network three times at boot. If that fails,
+or no network is set, it opens the access point **ATU-100** (no password):
+join it with a phone, browse to http://192.168.71.1/, open **Wi-Fi**, enter
+the network and press **Save and restart**. While the access point is up the
+ESP32 keeps trying the configured network every 30 s and restarts normally
+once it answers. **Forget saved** goes back to the `cfg.toml` network.
+
+The tuner's own display shows the address, so no serial monitor is needed:
+`WiFi <network>` / `<IP>` at boot, whenever the PIC (re)starts talking and
+when the address changes; in setup mode `WiFi ATU-100` / `192.168.71.1`
+every minute. On the 128x64 displays (types 4 and 5) it is split over four
+short lines.
 
 Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
-`?c=bypass&on=0|1`, `?c=auto&on=0|1`, `?c=set&ind=0-127&cap=0-127&sw=0|1`.
+`?c=bypass&on=0|1`, `?c=auto&on=0|1`, `?c=set&ind=0-127&cap=0-127&sw=0|1`;
+`GET|POST|DELETE /api/pic/firmware` (stored firmware, see below);
+`GET /api/wifi`, `POST /api/wifi` (form fields `ssid`, `psk`),
+`POST /api/wifi/forget`.
 
 ### Programming the PIC from the ESP32
 
@@ -90,3 +122,36 @@ From a PC without the page:
 curl.exe -X POST --data-binary "@pic/build/ATU100-ESP32.hex" "http://atu100/api/pic/program?eeprom=0"
 curl.exe http://atu100/api/pic/status
 ```
+
+### Automatic PIC update
+
+Upload the `.hex` once to the ESP32 and it keeps the PIC on that firmware:
+expand **PIC firmware**, pick the file and press **Store for auto-update**
+(or `curl.exe -X POST --data-binary "@pic/build/ATU100-ESP32.hex" http://atu100/api/pic/firmware`).
+The file is checked and kept in the ESP32's flash, so it survives a reboot.
+
+Whenever the PIC reports a different fingerprint (or runs firmware too old
+to report one), the ESP32 waits for 5 s with no RF and no tune, shows
+**PIC update / Do not transmit** on the tuner's display for 3 s, then
+programs and verifies the PIC and resets it. The EEPROM (your settings) is
+kept; it is written from the file only if the PIC's EEPROM is blank. Each
+image is tried once per boot, so a failure doesn't loop; storing the file
+again retries. **Remove stored** turns automatic updates off. The page shows
+the stored and running fingerprints and what the updater is doing.
+
+If the PIC never talks after boot (blank, crashed, or no link firmware),
+the ESP32 looks at it once over ICSP 12 s after boot: it updates it from
+the stored image if there is one. If the PIC is blank and nothing is stored,
+the ESP32 drives the OLED itself (PIC held in reset) to show where to upload
+the firmware.
+
+Things to know:
+
+- A silent PIC gets one ICSP entry (MCLR reset, Vpp) per ESP32 boot, even
+  if it was only quiet because its display type is 0 (LED, no link).
+- Programming needs the 12 V supply. Don't key the transmitter while
+  "PIC update" is shown; the update only starts with no RF, but it doesn't
+  stop if RF appears part-way.
+- The setup access point has no password; anyone in range can reach the
+  page while it is up. It only opens when the configured network can't be
+  joined.
