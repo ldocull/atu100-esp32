@@ -1,0 +1,36 @@
+{
+    "configurations": [
+        {
+            "name": "PIC16F1938 (XC8)",
+            "includePath": [
+                "${workspaceFolder}/src/**",
+                "C:/Program Files/Microchip/xc8/v3.00/pic/include",
+                "C:/Program Files/Microchip/xc8/v3.00/pic/include/c99",
+                "C:/Program Files/Microchip/xc8/v3.00/pic/include/proc"
+            ],
+            "defines": [
+                "__XC",
+                "__XC8",
+                "__XC8__",
+                "__PICC__",
+                "_16F1938",
+                "__16F1938",
+                "_PIC14E",
+                "_XTAL_FREQ=16000000UL",
+                "__interrupt(...)=",
+                "__at(x)=",
+                "__bit=unsigned char",
+                "__persistent=",
+                "__near=",
+                "__far=",
+                "__eeprom=",
+                "__section(x)=",
+                "asm(x)="
+            ],
+            "compilerPath": "",
+            "cStandard": "c99",
+            "intelliSenseMode": "windows-gcc-x86"
+        }
+    ],
+    "version": 4
+}

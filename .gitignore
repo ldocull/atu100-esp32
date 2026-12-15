@@ -1,0 +1,7 @@
+﻿pic/build/
+esp32/target/
+esp32/.embuild/
+esp32/cfg.toml
+kicad/**/*-bak
+kicad/**/fp-info-cache
+

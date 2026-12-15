@@ -1,0 +1,20 @@
+[build]
+target = "xtensa-esp32-espidf"
+# ESP-IDF's CMake build fails on long Windows paths, so build output goes
+# to a short folder outside the project. Safe to delete; it is rebuilt.
+target-dir = "D:/atu-tgt"
+
+[target.xtensa-esp32-espidf]
+linker = "ldproxy"
+runner = "espflash flash --monitor"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32"
+ESP_IDF_VERSION = "v5.3.2"
+# Keep ESP-IDF and its tools in %USERPROFILE%\.espressif rather than under
+# target\, which avoids Windows path-length problems in the ESP-IDF build.
+ESP_IDF_TOOLS_INSTALL_DIR = "global"

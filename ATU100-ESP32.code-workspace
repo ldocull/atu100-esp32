@@ -1,0 +1,25 @@
+{
+    "folders": [
+        { "name": "PIC16F1938 (XC8)", "path": "pic" },
+        { "name": "ESP32 (Rust)", "path": "esp32" },
+        { "name": "KiCAD & docs", "path": "kicad" },
+        { "name": "(root)", "path": "." }
+    ],
+    "settings": {
+        "files.associations": { "*.h": "c" },
+        "files.exclude": {
+            "**/build/**/*.{p1,d,pre,sdb,sym,lst,cmf,hxl,rlf,o}": true
+        },
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true
+    },
+    "extensions": {
+        "recommendations": [
+            "ms-vscode.cpptools",
+            "microchip.mplab-extension-pack",
+            "rust-lang.rust-analyzer",
+            "tamasfe.even-better-toml",
+            "ms-vscode.vscode-serial-monitor"
+        ]
+    }
+}

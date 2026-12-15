@@ -1,0 +1,8 @@
+# Copy this file to cfg.toml and fill in your Wi-Fi network.
+# cfg.toml is git-ignored so your password stays out of version control.
+# Leave wifi_ssid empty to run as an open access point named "ATU-100"
+# (browse to http://192.168.71.1).
+[atu100-esp32]
+wifi_ssid = ""
+wifi_psk = ""
+hostname = "atu100"

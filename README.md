@@ -1,0 +1,65 @@
+# ATU100-ESP32
+
+N7DDC ATU-100 Extended board (PIC16F1938) with Wi-Fi remote control from an
+ESP32-DevKitC-32E. Open `ATU100-ESP32.code-workspace` in VS Code.
+
+| Folder   | What                                                              |
+|----------|-------------------------------------------------------------------|
+| `pic/`   | ATU-100 firmware V3.2 ported from mikroC to MPLAB XC8 v3.00, plus the ESP32 link |
+| `esp32/` | Rust (esp-idf) firmware: I2C slave, Wi-Fi, web page               |
+| `kicad/` | `FacePlates` KiCad project, `reference/` schematics + manual + N7DDC PCB files, `mechanical/` panel DXF/SVG and STL |
+
+The tuner firmware is based on David Fainitski's (N7DDC)
+[ATU-100 firmware](https://github.com/Dfinitski/N7DDC-ATU-100-mini-and-extended-boards).
+That repository has no licence file, so check with the author before
+publishing this port.
+
+## How the PIC and ESP32 talk
+
+The PIC16F1938 has no free pins (the hardware UART pins drive the
+Cap_47/Cap_10 relays), so the ESP32 joins the **display I2C bus**
+(RB6 = SCL, RB7 = SDA) as an I2C slave at address `0x42`. The OLED keeps
+working. Once per main-loop pass the PIC writes a 16-byte status frame and
+reads a 7-byte command frame back; see `pic/src/esp_link.h`. If no ESP32
+answers, the PIC carries on as normal.
+
+The link only runs when an I2C display type is set in EEPROM cell 1
+(type 0, the two-colour LED, uses RB6/RB7 as outputs).
+
+### Wiring
+
+| ATU-100 display header | ESP32-DevKitC |
+|------------------------|---------------|
+| SDA (RB7)              | GPIO21        |
+| SCL (RB6)              | GPIO22        |
+| GND                    | GND           |
+
+**ESP32 pins are not 5 V tolerant.** The PIC only pulls the lines low, so the
+bus voltage is whatever the pull-ups go to. Pull SDA/SCL up to **3.3 V**
+(the PIC reads 3.3 V as high on PORTB), or put a BSS138-style level shifter
+between the boards. Check what your OLED module's pull-ups connect to.
+
+## PIC firmware (`pic/`)
+
+- **Build:** Ctrl+Shift+B (`pic/build.ps1`, XC8 v3.00). Output `pic/build/ATU100-ESP32.hex`.
+- **Flash:** run the `Flash` task. It uses MPLAB IPE 6.20 and **keeps the
+  EEPROM already on the chip** (`-Z`), so your display type, relay values
+  and calibration survive. It powers the board from the programmer (`-OL`);
+  remove `-OL` from `pic/.vscode/tasks.json` if the board has its own supply.
+- EEPROM defaults from the original firmware are in `pic/src/eeprom_defaults.c`.
+
+## ESP32 firmware (`esp32/`)
+
+One-time setup (already done on this PC): `cargo install espup ldproxy espflash`,
+then `espup install --targets esp32`.
+
+1. Copy `esp32/cfg.toml.example` to `esp32/cfg.toml` and set your Wi-Fi
+   (leave the SSID empty for an open access point `ATU-100` at http://192.168.71.1/).
+2. Build: `ESP32: Build` task (`cargo build --release`). The first build
+   downloads ESP-IDF and takes a while. Build output goes to `D:\atu-tgt`
+   (set in `esp32/.cargo/config.toml`) because ESP-IDF fails on long
+   Windows paths; that folder is safe to delete.
+3. Flash: `ESP32: Flash + monitor` task, which prints the IP address.
+
+Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
+`?c=bypass&on=0|1`, `?c=auto&on=0|1`, `?c=set&ind=0-127&cap=0-127&sw=0|1`.

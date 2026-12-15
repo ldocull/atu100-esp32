@@ -1,0 +1,59 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/build.ps1"],
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": {
+                "owner": "xc8",
+                "fileLocation": ["autoDetect", "${workspaceFolder}"],
+                "pattern": {
+                    "regexp": "^(.*?):(\\d+):(?:(\\d+):)?\\s+(warning|error|advisory):\\s+(?:\\(\\d+\\)\\s+)?(.*)$",
+                    "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+                }
+            }
+        },
+        {
+            "label": "Build (debug)",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/build.ps1", "-Debug"],
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "Clean",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/build.ps1", "-Clean"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Flash",
+            "type": "process",
+            "command": "C:/Program Files/Microchip/MPLABX/v6.20/mplab_platform/mplab_ipe/ipecmd.exe",
+            "args": [
+                "-TP${input:programmer}",
+                "-P16F1938",
+                "-F${workspaceFolder}/build/ATU100-ESP32.hex",
+                "-M",
+                "-Z",
+                "-OL"
+            ],
+            "dependsOn": "Build",
+            "problemMatcher": []
+        }
+    ],
+    "inputs": [
+        {
+            "id": "programmer",
+            "type": "pickString",
+            "description": "Programmer",
+            "options": ["PPK3", "PPK4", "PPK5", "SNAP", "ICD4"],
+            "default": "PPK4"
+        }
+    ]
+}

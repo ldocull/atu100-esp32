@@ -1,0 +1,29 @@
+﻿[package]
+name = "atu100-esp32"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+
+[[bin]]
+name = "atu100-esp32"
+harness = false   # no test harness on the ESP32
+
+[profile.release]
+opt-level = "s"
+
+[profile.dev]
+debug = true
+opt-level = "z"
+
+[features]
+default = []
+experimental = ["esp-idf-svc/experimental"]
+
+[dependencies]
+log = "0.4"
+anyhow = "1"
+esp-idf-svc = "0.51"
+toml-cfg = "0.2"
+
+[build-dependencies]
+embuild = "0.33"
