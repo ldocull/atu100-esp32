@@ -1,0 +1,7 @@
+[package]
+name = "oled_compare"
+version = "0.1.0"
+edition = "2021"
+description = "Renders the ESP32's direct OLED output (old vs new) through an SSD1306 model"
+
+[dependencies]

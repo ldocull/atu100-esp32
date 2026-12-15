@@ -16,6 +16,7 @@ mod hex;
 mod icsp;
 mod link;
 mod oled;
+mod oled_core;
 mod store;
 mod web;
 mod wifi;

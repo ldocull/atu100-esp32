@@ -8,3 +8,4 @@ kicad/**/fp-info-cache
 kicad/**/*-backups/
 pc/target/
 kicad/**/_autosave-*
+tools/*/target/
