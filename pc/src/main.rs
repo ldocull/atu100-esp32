@@ -598,9 +598,31 @@ impl eframe::App for App {
     }
 }
 
+/// The largest image in app_icon.ico (all its images are PNG), for the window's title bar.
+fn window_icon() -> Option<egui::IconData> {
+    let ico: &[u8] = include_bytes!("../app_icon.ico");
+    let count = u16::from_le_bytes([*ico.get(4)?, *ico.get(5)?]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let e = ico.get(6 + 16 * i..22 + 16 * i)?;
+        let w = if e[0] == 0 { 256 } else { e[0] as u32 };
+        let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+        let off = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+        let data = ico.get(off..off + size)?;
+        if data.starts_with(b"\x89PNG") && best.is_none_or(|(bw, _)| w > bw) {
+            best = Some((w, data));
+        }
+    }
+    eframe::icon_data::from_png_bytes(best?.1).ok()
+}
+
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("ATU-100 Panel")
             .with_inner_size([760.0, 520.0])
             .with_min_inner_size([560.0, 400.0]),
