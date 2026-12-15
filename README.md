@@ -7,7 +7,7 @@ ESP32-DevKitC-32E. Open `ATU100-ESP32.code-workspace` in VS Code.
 |----------|-------------------------------------------------------------------|
 | `pic/`   | ATU-100 firmware V3.2 ported from mikroC to MPLAB XC8 v3.00, plus the ESP32 link |
 | `esp32/` | Rust (esp-idf) firmware: I2C slave, Wi-Fi, web page               |
-| `kicad/` | `ESP32_Interface` KiCad 9 project (level shifter + DevKitC headers, schematic only so far), `FacePlates` KiCad 5 panel PCB, `reference/` schematics + manual + N7DDC PCB files, `mechanical/` panel DXF/SVG and STL |
+| `kicad/` | `ESP32_Interface` KiCad 9 project (schematic only so far: 12 V in, 3.3 V buck, ~8.5 V Vpp, ESP32-WROOM-32E with CH340C USB programming, level-shifted PROG-header link that also lets the ESP32 program the PIC), `FacePlates` KiCad 5 panel PCB, `reference/` schematics + manual + N7DDC PCB files, `mechanical/` panel DXF/SVG and STL |
 
 The tuner firmware is based on David Fainitski's (N7DDC)
 [ATU-100 firmware](https://github.com/Dfinitski/N7DDC-ATU-100-mini-and-extended-boards).
