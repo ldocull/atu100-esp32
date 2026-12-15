@@ -42,7 +42,8 @@ panel buttons.
 180 mm bed, so any Bambu printer including the A1 mini.
 
 - **Front panel:** OLED window and TUNE / BYP / AUTO buttons (7 mm holes,
-  labelled). 20 mm clear behind it for the button bodies.
+  labelled). 10.5 mm clear behind it before the interface board; the AUTO
+  button sits about 22 mm in front of the 12 V terminal's wire entry.
 - **Behind that:** the interface board on four M3 standoffs (6 mm), with
   the DevKitC's antenna end towards the right side wall (plastic, so Wi-Fi
   gets out: keep that wall uncoated if you shield the box). Its USB port
@@ -51,7 +52,8 @@ panel buttons.
   plate, 137.6 × 33 × 1 mm aluminium or copper, with a 24 × 10 mm notch
   at the top, centred 50.8 mm from its left end (looking from the front),
   for the PROG and OLED cables. Ground it to the ATU board's ground.
-- **Rear:** the ATU-100 board on four M3 standoffs.
+- **Rear:** the ATU-100 board on four M3 standoffs, 13.5 mm in front of the
+  rear wall to clear the SO-239s.
 - **Rear panel:** TX and ANT SO-239s (16 mm hole, 4 screws on 18.3 mm), with
   the 12 V jack (8 mm hole) and GND stud between them.
 - **Lid:** four M3 screws into bosses on the side walls, vent slots over the
@@ -82,7 +84,7 @@ Params aliases):
 - OLED module: `OLED_PITCH_X`, `OLED_PITCH_Z`, `OLED_WIN_DZ` (where the
   lit area sits on the module); modules differ by a millimetre or two.
 - `BUTTON_D` (7.2 mm for common 7 mm momentary buttons; 12.2 for 12 mm).
-  Check the buttons' depth behind the panel against `FRONT_ZONE` (20 mm).
+  Check the buttons' depth behind the panel against `FRONT_ZONE` (10.5 mm).
 - `DC_D` (8 mm; many panel jacks need 11-12 mm).
 - Where the RF in/out and PROG pads are on your ATU board, to choose which
   SO-239 is TX and which is ANT (swap the LabelTX / LabelANT strings).
