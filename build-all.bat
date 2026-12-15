@@ -32,6 +32,8 @@ echo PIC   hex : %~dp0pic\build\ATU100-ESP32.hex
 echo PIC   elf : %~dp0pic\build\ATU100-ESP32.elf
 echo ESP32 elf : D:\atu-tgt\xtensa-esp32-espidf\release\atu100-esp32
 echo ESP32 bin : D:\atu-tgt\atu100-esp32.bin
+copy  D:\Users\Larry\Documents\VSCode_Projects\ATU100-ESP32\pic\build\ATU100-ESP32.hex D:\atu-tgt
+copy D:\Users\Larry\Documents\VSCode_Projects\ATU100-ESP32\pic\build\ATU100-ESP32.elf D:\atu-tgt
 exit /b 0
 
 :fail_pic
