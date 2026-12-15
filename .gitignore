@@ -9,3 +9,6 @@ kicad/**/*-backups/
 pc/target/
 kicad/**/_autosave-*
 tools/*/target/
+freecad/out/*.step
+freecad/out/*.FCBak
+__pycache__/
