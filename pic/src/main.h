@@ -405,8 +405,10 @@ void tune(void)
         L_mult = 1;
         sharp_ind();
     }
-    if (SWR < 120) return;
-    if (C_q > 5) {
+    // Stock 3.2 returned here when SWR < 120, leaving L_mult at 1, so later coarse
+    // tunes only reached a quarter of the inductor range until a power cycle.
+    // Fall through instead so both multipliers are always restored below.
+    if (SWR >= 120 && C_q > 5) {
         step_cap = C_mult;
         C_mult = 1;
         sharp_cap();
