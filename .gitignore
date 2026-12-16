@@ -8,6 +8,8 @@ kicad/**/fp-info-cache
 kicad/**/*-backups/
 pc/target/
 kicad/**/_autosave-*
+kicad/**/~_autosave-*
+*.lck
 tools/*/target/
 freecad/out/*.step
 freecad/out/*.FCBak
