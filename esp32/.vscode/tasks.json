@@ -9,6 +9,31 @@
             "problemMatcher": ["$rustc"]
         },
         {
+            "label": "ESP32: Build with Bluetooth",
+            "type": "shell",
+            "command": "cargo build --release --features bluetooth",
+            "options": {
+                "env": {
+                    "ESP_IDF_SDKCONFIG_DEFAULTS": "${workspaceFolder}/sdkconfig.defaults;${workspaceFolder}/sdkconfig.bluetooth",
+                    "CARGO_TARGET_DIR": "D:/atu-tgt-bt"
+                }
+            },
+            "group": "build",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "ESP32: Flash + monitor (Bluetooth build)",
+            "type": "shell",
+            "command": "cargo run --release --features bluetooth",
+            "options": {
+                "env": {
+                    "ESP_IDF_SDKCONFIG_DEFAULTS": "${workspaceFolder}/sdkconfig.defaults;${workspaceFolder}/sdkconfig.bluetooth",
+                    "CARGO_TARGET_DIR": "D:/atu-tgt-bt"
+                }
+            },
+            "problemMatcher": ["$rustc"]
+        },
+        {
             "label": "ESP32: Flash + monitor",
             "type": "shell",
             "command": "cargo run --release",

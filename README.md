@@ -116,6 +116,44 @@ Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
 `GET /api/wifi`, `POST /api/wifi` (form fields `ssid`, `psk`),
 `POST /api/wifi/forget`.
 
+### Bluetooth LE (optional build)
+
+For portable use the tuner can also be reached over Bluetooth LE, and it
+looks like a second Xiegu GPA100 to
+[gpa100_server](https://github.com/ldocull/gpa100_server): service `0xFFE0`,
+characteristic `0xFFE1` (write, write without response, notify), advertised
+as **ATU-100**. The server keeps two links, one to the amp and one to the
+tuner, and sends both the same CI-V frames (IC-705 style, radio `0xA4`,
+controller `0xE0`):
+
+| Server sends | Tuner does |
+|---|---|
+| `FE FE E0 A4 03 <5 BCD bytes> FD` (also cmd `00`) | takes the frequency, and from it the band |
+| `FE FE E0 A4 1C 00 <00/01> FD` | notes TX state |
+
+When a client turns on notifications the tuner sends a greeting line and
+asks for the frequency itself (`FE FE A4 E0 03 FD`), as the amp does. The
+tuner's own commands go as text lines (CR or LF) on the same
+characteristic, the same commands as the TCP bridge above, answered by the
+module itself, plus `FREQ`, `FREQ <hz>` and `BAND`; `STATUS` adds
+`freq=<hz> band=<name> tx=0|1` at the end. Text never holds `0xFE`/`0xFD`,
+so the server's CI-V parser skips it. One client at a time, like the amp.
+Wi-Fi keeps working alongside (the two share the radio).
+
+It is off in the normal build. To build it (PowerShell, in `esp32/`):
+
+```powershell
+$env:ESP_IDF_SDKCONFIG_DEFAULTS = "$PWD\sdkconfig.defaults;$PWD\sdkconfig.bluetooth"
+$env:CARGO_TARGET_DIR = "D:/atu-tgt-bt"
+cargo build --release --features bluetooth
+```
+
+or run the `ESP32: Build with Bluetooth` task. It builds into its own
+folder so switching between the two builds doesn't rebuild ESP-IDF each
+time. To try it without the server, any BLE terminal app (nRF Connect,
+LightBlue, Serial Bluetooth Terminal) can connect to **ATU-100**, turn on
+notifications on `FFE1` and write `STATUS`, `WATCH ON` or `FREQ 14074000`.
+
 ### Programming the PIC from the ESP32
 
 Open the web page, expand **PIC firmware**, pick `pic/build/ATU100-ESP32.hex`

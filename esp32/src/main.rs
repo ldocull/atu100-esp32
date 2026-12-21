@@ -11,13 +11,25 @@
 //!   fingerprint differs (and no RF is present).
 //! - Wi-Fi with a setup access point; the IP address is shown on the
 //!   tuner's display. Web page at http://<ip>/.
+//! - Optional (`--features bluetooth`): a Bluetooth LE link that looks like
+//!   a Xiegu GPA100 to gpa100_server, carrying the radio's frequency (CI-V)
+//!   and the tuner's text commands. See ble.rs.
 
+#[cfg(feature = "bluetooth")]
+mod ble;
+#[cfg(feature = "bluetooth")]
+mod civ;
 mod hex;
 mod icsp;
+#[cfg(feature = "bluetooth")]
+mod lines;
 mod link;
 mod oled;
 mod oled_core;
 mod store;
+#[cfg(feature = "bluetooth")]
+#[allow(dead_code)] // only the band table is used so far
+mod tune_memory;
 mod web;
 mod wifi;
 
@@ -188,7 +200,11 @@ fn main() -> Result<()> {
     }
 
     // ---- Wi-Fi
-    let mut wifi = BlockingWifi::wrap(EspWifi::new(p.modem, sysloop.clone(), Some(nvs.clone()))?, sysloop)?;
+    #[cfg(not(feature = "bluetooth"))]
+    let wifi_modem = p.modem;
+    #[cfg(feature = "bluetooth")]
+    let (wifi_modem, bt_modem) = p.modem.split();
+    let mut wifi = BlockingWifi::wrap(EspWifi::new(wifi_modem, sysloop.clone(), Some(nvs.clone()))?, sysloop)?;
     let creds = wifi::load_creds(&nvs);
     let info = wifi::start(&mut wifi, creds.as_ref())?;
     {
@@ -199,6 +215,16 @@ fn main() -> Result<()> {
 
     // ---- Web server (must stay alive)
     let _server = web::start(shared.clone(), nvs.clone())?;
+
+    // ---- Bluetooth LE (optional build): Wi-Fi stays as it is
+    #[cfg(feature = "bluetooth")]
+    let _radio = match ble::start(bt_modem, nvs.clone(), shared.clone()) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            warn!("Bluetooth did not start: {e}");
+            None
+        }
+    };
 
     // ---- Keep Wi-Fi up, and keep the display informed
     let mut last_try = Instant::now();

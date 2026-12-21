@@ -18,11 +18,15 @@ opt-level = "z"
 [features]
 default = []
 experimental = ["esp-idf-svc/experimental"]
+# Bluetooth LE link that looks like a GPA100 to gpa100_server (src/ble.rs).
+# Off by default; also needs sdkconfig.bluetooth, see README.
+bluetooth = ["experimental", "dep:enumset"]
 
 [dependencies]
 log = "0.4"
 anyhow = "1"
 esp-idf-svc = "0.51"
+enumset = { version = "1", optional = true }
 
 [build-dependencies]
 embuild = "0.33"
