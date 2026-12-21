@@ -10,6 +10,7 @@ fn main() {
     let mut ssid = String::new();
     let mut psk = String::new();
     let mut hostname = String::from("atu100");
+    let mut callsign = String::new();
 
     match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -32,6 +33,7 @@ fn main() {
                     "wifi_ssid" => ssid = value,
                     "wifi_psk" => psk = value,
                     "hostname" => hostname = value,
+                    "callsign" => callsign = value,
                     other => println!("cargo:warning=cfg.toml: unknown setting '{other}' ignored"),
                 }
             }
@@ -47,6 +49,7 @@ fn main() {
     println!("cargo:rustc-env=ATU_CFG_WIFI_SSID={ssid}");
     println!("cargo:rustc-env=ATU_CFG_WIFI_PSK={psk}");
     println!("cargo:rustc-env=ATU_CFG_HOSTNAME={hostname}");
+    println!("cargo:rustc-env=ATU_CFG_CALLSIGN={callsign}");
     embuild::espidf::sysenv::output();
 }
 

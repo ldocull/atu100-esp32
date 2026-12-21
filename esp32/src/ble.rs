@@ -23,7 +23,7 @@ use esp_idf_svc::bt::ble::gatt::{
 };
 use esp_idf_svc::bt::{BdAddr, Ble, BtDriver, BtUuid};
 use esp_idf_svc::hal::modem::BluetoothModem;
-use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp_idf_svc::sys::{EspError, ESP_FAIL};
 use log::{info, warn};
 
@@ -31,9 +31,16 @@ use crate::civ::{self, Frame, Item, Rx};
 use crate::lines::{self, Radio, Session};
 use crate::SharedRef;
 
-/// Name the tuner advertises. gpa100_server lists it with the amps because
-/// it offers the FFE0 service; the name tells the two apart.
-pub const DEVICE_NAME: &str = "ATU-100";
+/// The tuner advertises as "ATU-100" or "ATU-100 <callsign>", with the
+/// FFE0 service UUID beside it. The GPA100 advertises FFE0 with no name,
+/// so the name (always starting "ATU") tells the two apart; the band-button
+/// page and gpa100_server rely on that prefix.
+pub const NAME_PREFIX: &str = "ATU-100";
+/// Flags (3) + 16-bit UUID (4) + name header (2) + "ATU-100 " (8) + call
+/// stays well inside the 31-byte advertisement.
+pub const MAX_CALLSIGN: usize = 10;
+const NVS_NS: &str = "ble";
+const NVS_CALL: &str = "call";
 pub const SERVICE_UUID: u16 = 0xFFE0;
 pub const CHAR_UUID: u16 = 0xFFE1;
 const CCCD_UUID: u16 = 0x2902;
@@ -77,18 +84,49 @@ struct Server {
     state: Mutex<State>,
     shared: SharedRef,
     radio: RadioRef,
+    nvs: EspDefaultNvsPartition,
+    callsign: Mutex<String>,
+}
+
+/// Letters, digits, '/' and '-', up to MAX_CALLSIGN, upper-cased.
+pub fn clean_callsign(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_uppercase();
+    let ok = s.len() <= MAX_CALLSIGN && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '-');
+    ok.then_some(s)
+}
+
+pub fn device_name(callsign: &str) -> String {
+    if callsign.is_empty() {
+        NAME_PREFIX.to_string()
+    } else {
+        format!("{NAME_PREFIX} {callsign}")
+    }
+}
+
+/// Callsign saved over Bluetooth wins over the one built in from cfg.toml.
+fn load_callsign(nvs: &EspDefaultNvsPartition) -> String {
+    let mut buf = [0u8; 32];
+    let saved = EspNvs::new(nvs.clone(), NVS_NS, true)
+        .ok()
+        .and_then(|n| n.get_str(NVS_CALL, &mut buf).ok().flatten().map(str::to_string));
+    saved
+        .or_else(|| clean_callsign(env!("ATU_CFG_CALLSIGN")))
+        .unwrap_or_default()
 }
 
 /// Start the BLE service. Keep the returned value alive.
 pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedRef) -> Result<RadioRef> {
-    let bt = Arc::new(BtDriver::<Ble>::new(modem, Some(nvs))?);
+    let bt = Arc::new(BtDriver::<Ble>::new(modem, Some(nvs.clone()))?);
     let radio: RadioRef = Arc::new(Mutex::new(Radio::default()));
+    let callsign = load_callsign(&nvs);
     let server = Arc::new(Server {
         gap: EspBleGap::new(bt.clone())?,
         gatts: EspGatts::new(bt)?,
         state: Mutex::new(State::default()),
         shared,
         radio: radio.clone(),
+        nvs,
+        callsign: Mutex::new(callsign),
     });
 
     {
@@ -110,7 +148,7 @@ pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedR
             std::thread::sleep(WATCH_PERIOD);
             server.watch_tick();
         })?;
-    info!("Bluetooth LE: advertising as {DEVICE_NAME}");
+    info!("Bluetooth LE: starting");
     Ok(radio)
 }
 
@@ -126,10 +164,48 @@ fn fail() -> EspError {
 
 impl Server {
     fn on_gap(&self, ev: BleGapEvent) -> Result<(), EspError> {
+        // One client at a time, like the amp: no advertising while connected.
         if let BleGapEvent::AdvertisingConfigured(_) = ev {
-            self.gap.start_advertising()?;
+            if self.state.lock().unwrap().conn.is_none() {
+                self.gap.start_advertising()?;
+            }
         }
         Ok(())
+    }
+
+    /// Set the GAP name and advertisement; advertising (re)starts once the
+    /// stack confirms it (see on_gap).
+    fn advertise(&self) -> Result<(), EspError> {
+        let name = device_name(&self.callsign.lock().unwrap());
+        info!("Bluetooth LE: advertising as \"{name}\"");
+        self.gap.set_device_name(&name)?;
+        self.gap.set_adv_conf(&AdvConfiguration {
+            include_name: true,
+            service_uuid: Some(BtUuid::uuid16(SERVICE_UUID)),
+            flag: 0x06, // general discoverable, BLE only
+            ..Default::default()
+        })
+    }
+
+    /// CALLSIGN [call|NONE]
+    fn callsign_cmd(&self, arg: Option<&str>) -> String {
+        let Some(arg) = arg else {
+            let c = self.callsign.lock().unwrap();
+            return format!("CALLSIGN {}", if c.is_empty() { "none" } else { c.as_str() });
+        };
+        let call = if arg.eq_ignore_ascii_case("NONE") { Some(String::new()) } else { clean_callsign(arg) };
+        let Some(call) = call else {
+            return format!("ERR use CALLSIGN <up to {MAX_CALLSIGN} letters, digits, / or -> or CALLSIGN NONE");
+        };
+        let saved = EspNvs::new(self.nvs.clone(), NVS_NS, true).and_then(|mut n| n.set_str(NVS_CALL, &call));
+        if let Err(e) = saved {
+            return format!("ERR not saved: {e}");
+        }
+        *self.callsign.lock().unwrap() = call.clone();
+        if let Err(e) = self.advertise() {
+            warn!("Bluetooth: {e}");
+        }
+        format!("OK name={}", device_name(&call))
     }
 
     fn on_gatts(&self, gatt_if: GattInterface, ev: GattsEvent) -> Result<(), EspError> {
@@ -137,13 +213,7 @@ impl Server {
             GattsEvent::ServiceRegistered { status, app_id } if app_id == APP_ID => {
                 ok(status)?;
                 self.state.lock().unwrap().gatt_if = Some(gatt_if);
-                self.gap.set_device_name(DEVICE_NAME)?;
-                self.gap.set_adv_conf(&AdvConfiguration {
-                    include_name: true,
-                    service_uuid: Some(BtUuid::uuid16(SERVICE_UUID)),
-                    flag: 0x06, // general discoverable, BLE only
-                    ..Default::default()
-                })?;
+                self.advertise()?;
                 self.gatts.create_service(
                     gatt_if,
                     &GattServiceId { id: GattId { uuid: BtUuid::uuid16(SERVICE_UUID), inst_id: 0 }, is_primary: true },
@@ -309,9 +379,15 @@ impl Server {
                 None => return,
             }
         };
-        let mut radio = *self.radio.lock().unwrap();
-        let reply = lines::handle(line, &self.shared, &mut radio, &mut session);
-        *self.radio.lock().unwrap() = radio;
+        let mut words = line.split_whitespace();
+        let reply = if words.next().is_some_and(|v| v.eq_ignore_ascii_case("CALLSIGN")) {
+            self.callsign_cmd(words.next())
+        } else {
+            let mut radio = *self.radio.lock().unwrap();
+            let reply = lines::handle(line, &self.shared, &mut radio, &mut session);
+            *self.radio.lock().unwrap() = radio;
+            reply
+        };
         if reply.starts_with("STATUS") {
             session.last_sent = reply.clone();
         }

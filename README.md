@@ -122,7 +122,12 @@ For portable use the tuner can also be reached over Bluetooth LE, and it
 looks like a second Xiegu GPA100 to
 [gpa100_server](https://github.com/ldocull/gpa100_server): service `0xFFE0`,
 characteristic `0xFFE1` (write, write without response, notify), advertised
-as **ATU-100**. The server keeps two links, one to the amp and one to the
+as **ATU-100** or **ATU-100 &lt;callsign&gt;** (for example `ATU-100 WR9R`),
+with the FFE0 UUID in the advertisement too. The GPA100 advertises FFE0 with
+no name, so a name starting `ATU` marks the tuner. Set the callsign with
+`callsign = "WR9R"` in `cfg.toml`, or over Bluetooth with `CALLSIGN WR9R`
+(saved; `CALLSIGN NONE` clears it, `CALLSIGN` alone reads it), up to 10
+letters, digits, `/` or `-`. The server keeps two links, one to the amp and one to the
 tuner, and sends both the same CI-V frames (IC-705 style, radio `0xA4`,
 controller `0xE0`):
 

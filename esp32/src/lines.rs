@@ -17,6 +17,8 @@
 //! FREQ                 -> FREQ 14074000 band=20m   (FREQ none before one arrives)
 //! FREQ <hz>            -> OK band=20m   set it by hand (normally it comes as CI-V)
 //! BAND                 -> BAND 20m      (BAND none outside the ham bands)
+//! CALLSIGN             -> CALLSIGN WR9R (Bluetooth only; see ble.rs)
+//! CALLSIGN <call>|NONE -> OK name=ATU-100 WR9R
 //! HELP                 -> HELP <command list>
 //! QUIT                 -> BYE
 //! ```
@@ -72,7 +74,7 @@ pub fn handle(line: &str, shared: &SharedRef, radio: &mut Radio, session: &mut S
     let cmd = match verb.as_str() {
         "STATUS" => return status_line(shared, radio),
         "HELP" => {
-            return "HELP STATUS | WATCH ON|OFF | TUNE | BYPASS ON|OFF | AUTO ON|OFF | SET ind cap sw | RESET | WAKE | FREQ [hz] | BAND | QUIT".into()
+            return "HELP STATUS | WATCH ON|OFF | TUNE | BYPASS ON|OFF | AUTO ON|OFF | SET ind cap sw | RESET | WAKE | FREQ [hz] | BAND | CALLSIGN [call] | QUIT".into()
         }
         "QUIT" | "EXIT" => return "BYE".into(),
         "WATCH" => {
