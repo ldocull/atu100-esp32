@@ -133,7 +133,8 @@ controller `0xE0`):
 
 When a client turns on notifications the tuner sends a greeting line and
 asks for the frequency itself (`FE FE A4 E0 03 FD`), as the amp does. The
-tuner's own commands go as text lines (CR or LF) on the same
+tuner's own commands go as text lines (ended by CR, LF or the end of the
+BLE write) on the same
 characteristic, the same commands as the TCP bridge above, answered by the
 module itself, plus `FREQ`, `FREQ <hz>` and `BAND`; `STATUS` adds
 `freq=<hz> band=<name> tx=0|1` at the end. Text never holds `0xFE`/`0xFD`,

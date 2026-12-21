@@ -85,7 +85,8 @@ pub enum Item {
 }
 
 /// Splits the bytes written to the characteristic into CI-V frames and
-/// text lines (ended by CR or LF). BLE writes can split either anywhere.
+/// text lines. A line ends at CR, LF or the end of the write; a CI-V frame
+/// may be split across writes.
 #[derive(Default)]
 pub struct Rx {
     civ: Vec<u8>,
@@ -118,6 +119,13 @@ impl Rx {
             } else if self.text.len() < MAX_LINE {
                 self.text.push(b);
             }
+        }
+        // Phone BLE apps (nRF Connect, LightBlue) can't type a line ending,
+        // so a write that ends in the middle of text ends the line too.
+        // Every command fits in one 20-byte write.
+        if !self.in_civ && !self.text.is_empty() {
+            out.push(Item::Line(String::from_utf8_lossy(&self.text).into_owned()));
+            self.text.clear();
         }
         out
     }
