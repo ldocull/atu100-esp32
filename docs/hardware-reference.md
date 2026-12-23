@@ -102,9 +102,10 @@ Addresses are hex. "Two digits" values are written as they read: 13 means 1.3.
 | 20-2D | Capacitor values, pF, two cells each | |
 | 30 | High-power measurement mode (to 9999 W) | 00 |
 | 31 | Tandem match turns ratio (10 → about 150 W full scale) | 10 |
-| 32 | Display / backlight on-time, s; 00 = always | 00 |
+| 32 | Display / backlight on-time, s; 00 = always (this firmware: FF, never written, also = always) | 00 |
 | 33 | Extra indication: antenna power and efficiency | 01 |
 | 34 | Feeder loss, dB (12 = 1.2 dB) | 12 |
+| 35 | Stock 3.2: relays off while the display is off. This firmware ignores it and keeps the match | 00 |
 
 Automatic mode (manual): retune when SWR is above the threshold (cell 04)
 and has changed by more than (threshold - 1) since the last tune.

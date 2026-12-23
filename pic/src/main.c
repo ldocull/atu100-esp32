@@ -10,6 +10,9 @@
 //  - esp_service(): ESP32 link on the display I2C bus (see esp_link.h)
 //  - the ESP32 can put a text message on the display (its IP address,
 //    Wi-Fi setup hints); msg_show() / msg_end()
+//  - the relays stay set when the display sleeps (EEPROM cell 0x35, relays
+//    off with the display, is ignored: it dropped the match while idle),
+//    and an unwritten display-off delay (cell 0x32 = FF) means always on
 
 #include "compat.h"
 #include "oled_control.h"
@@ -169,12 +172,7 @@ void main(void)
 
         if (dysp_cnt != 0) dysp_cnt--;
         else if (Test == 0 && Dysp_delay != 0 && dysp == 1) {
-            if (Relay_off) {
-                set_ind(0);
-                set_cap(0);
-                set_sw(0);
-            }
-            dysp = 0;
+            dysp = 0;              // display only: the relays keep the match
             dysp_off();
         }
 
@@ -241,12 +239,11 @@ void button_proc_test(void)
     }
 }
 
-// Turn the display (and relays, if they were switched off) back on.
+// Turn the display back on.
 // Returns 1 if the display was off.
 static uint8_t wake_if_off(void)
 {
     if (dysp == 0) {
-        if (Relay_off == 1) { set_ind(ind); set_cap(cap); set_sw(SW); }
         dysp = 1;
         dysp_on();
         dysp_cnt = (int)(Dysp_delay * dysp_cnt_mult);
@@ -632,18 +629,6 @@ void lcd_pwr(void)
     PWR = 0;
     CLRWDT();
 
-    if (dysp == 0 && Relay_off == 1) {
-        get_pwr();
-        if (PWR >= 10) {
-            set_ind(ind);
-            set_cap(cap);
-            set_sw(SW);
-            dysp = 1;
-            dysp_on();
-            dysp_cnt = (int)(Dysp_delay * dysp_cnt_mult);
-        }
-        return;
-    }
     // peak detector
     cnt = 120;
     for (peak_cnt = 0; peak_cnt < cnt; peak_cnt++) {
@@ -664,7 +649,6 @@ void lcd_pwr(void)
         if (Dysp_delay > 0)
             dysp_cnt = (int)(Dysp_delay * dysp_cnt_mult);
         if (dysp == 0) {
-            if (Relay_off == 1) { set_ind(ind); set_cap(cap); set_sw(SW); }
             dysp = 1;
             dysp_on();
         }
@@ -858,10 +842,11 @@ void cells_init(void)
 
     P_High = EEPROM_Read(0x30);                // high power mode
     K_Mult = Bcd2Dec(EEPROM_Read(0x31));       // tandem match ratio
-    Dysp_delay = Bcd2Dec(EEPROM_Read(0x32));   // display-off delay
+    Dysp_delay = EEPROM_Read(0x32);            // display-off delay
+    if (Dysp_delay == 0xFF) Dysp_delay = 0;    // cell never written: display always on
+    else Dysp_delay = Bcd2Dec(Dysp_delay);
     Loss_ind = EEPROM_Read(0x33);
     Fid_loss = Bcd2Dec(EEPROM_Read(0x34));
-    Relay_off = Bcd2Dec(EEPROM_Read(0x35));
     CLRWDT();
 }
 
@@ -967,6 +952,10 @@ static uint8_t esp_run(const esp_cmd_t *c)
         display_wake();
         if (bypas == 0 && (c->arg[0] ? 1 : 0) != Auto) auto_toggle();
         break;
+    case ESP_CMD_SET_LC_NO_RF:
+        get_pwr();
+        if (PWR >= 10) break;      // don't switch relays under power
+        // fall through
     case ESP_CMD_SET_LC:
         display_wake();
         if (bypas == 0) {

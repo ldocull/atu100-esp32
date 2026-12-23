@@ -54,6 +54,8 @@ pub const CONFIG: Config = Config {
 
 /// The PIC is "online" if a status frame arrived within this time.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(3);
+/// From a status frame to loading the reply (see run_i2c).
+const FRAME_SWAP_WAIT_US: u32 = 3_000;
 /// No RF and no tune for this long before an automatic update.
 const QUIET_BEFORE_FLASH: Duration = Duration::from_secs(5);
 /// With no word from the PIC this long after boot, look at it over ICSP.
@@ -329,6 +331,7 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
         if last_check.elapsed() > Duration::from_millis(500) {
             last_check = Instant::now();
             let mut s = shared.lock().unwrap();
+            s.outbox.expire(); // also while the PIC is silent
             if let Some(job) = auto_update_check(&mut s, boot) {
                 s.pic.job = Some(job);
                 s.pic.state = "queued";
@@ -358,13 +361,18 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
                 s.disp_type = t;
             }
             s.outbox.on_status(&st);
+            s.outbox.expire();
             s.status = Some(st);
             s.last_rx = Some(Instant::now());
             s.outbox.frame()
         };
 
         // Replace whatever is waiting in the TX FIFO with the current
-        // command frame; the PIC reads it on its next pass.
+        // command frame, but not while the PIC reads it: a swap mid-read
+        // garbles the frame. The first PIC firmware reads within 2 ms of its
+        // status (and gets the frame loaded on the pass before); later ones
+        // pause 8 ms first and get this one.
+        icsp::wait_us(FRAME_SWAP_WAIT_US);
         unsafe {
             esp_idf_svc::sys::i2c_reset_tx_fifo(0);
         }

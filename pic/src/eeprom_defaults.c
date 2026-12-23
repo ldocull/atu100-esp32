@@ -14,7 +14,7 @@
 //  0E diode correction   0F L invert
 //  10-1D inductor values (nH, 2 cells each)   20-2D capacitor values (pF)
 //  30 high power mode   31 tandem match ratio   32 display-off delay (s)
-//  33 loss/efficiency display   34 feeder loss (dB x10)   35 relays off with display
+//  33 loss/efficiency display   34 feeder loss (dB x10)   35 not used (stock: relays off with display)
 //  FB-FF last tune result: swr_a lo/hi, SW, ind, cap
 #include <xc.h>
 

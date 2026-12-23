@@ -56,7 +56,7 @@ const FLASH_PASSES: usize = 2;
 /// per-core cycle counter, so it breaks when the scheduler moves this
 /// (unpinned) task to the other core, and a `sleep` of one 10 ms tick may
 /// last anywhere from 0 to 10 ms. esp_timer is shared by both cores.
-fn wait_us(us: u32) {
+pub fn wait_us(us: u32) {
     let start = unsafe { esp_timer_get_time() };
     while unsafe { esp_timer_get_time() } - start <= us as i64 {}
 }
