@@ -147,6 +147,32 @@ impl Memory {
         &self.bands[band]
     }
 
+    /// Everything saved as a table for a spreadsheet, by band and frequency.
+    /// L and C are the parts' nominal values.
+    pub fn csv(&self) -> String {
+        let net = Network::default();
+        let mut out = String::from("Band,Frequency (MHz),L (uH),C (pF),C side,L relays,C relays,SWR\r\n");
+        for (b, band) in BANDS.iter().enumerate() {
+            let mut list = self.bands[b].clone();
+            list.sort_by_key(|p| p.hz);
+            for p in list {
+                let x = p.setting;
+                let mhz = if p.hz == 0 { "whole band".into() } else { format!("{}.{:06}", p.hz / 1_000_000, p.hz % 1_000_000) };
+                let swr = if p.swr == 0 { String::new() } else { format!("{:.2}", p.swr as f32 / 100.0) };
+                out += &format!(
+                    "{},{mhz},{:.2},{:.0},{},{},{},{swr}\r\n",
+                    band.name,
+                    net.l_h(x.ind) * 1e6,
+                    net.c_f(x.cap) * 1e12,
+                    if x.c_out { "output" } else { "input" },
+                    x.ind,
+                    x.cap,
+                );
+            }
+        }
+        out
+    }
+
     /// The radio is on this band or frequency.
     pub fn report(&mut self, t: Tuned, now: Duration) {
         let moved = !self.tuned.is_some_and(|c| c.same(t));
@@ -788,6 +814,30 @@ mod tests {
         let with = swr(vec![good(3_600_000), poor, good(3_800_000)]);
         assert!(with < 1.3, "{with}");
         assert!(swr(vec![poor, good(3_800_000)]) > with + 0.2, "the test proves nothing");
+    }
+
+    #[test]
+    fn table_for_a_spreadsheet() {
+        let mut m = Memory::default();
+        for (t, s, swr) in [
+            (Tuned::Freq(14_100_000), M20, 108),
+            (Tuned::Freq(7_105_000), M40, 113),
+            (Tuned::Band(3), M40, 0),
+            (Tuned::Freq(10_135_000), M30, 110),
+        ] {
+            m.report(t, Duration::ZERO);
+            m.save(s, swr);
+        }
+        // L and C as the tuner showed them on 2026-12-23
+        let rows = [
+            "Band,Frequency (MHz),L (uH),C (pF),C side,L relays,C relays,SWR",
+            "40m,whole band,0.22,470,input,4,32,",
+            "40m,7.105000,0.22,470,input,4,32,1.13",
+            "30m,10.135000,0.00,147,output,0,12,1.10",
+            "20m,14.100000,0.00,47,output,0,4,1.08",
+            "",
+        ];
+        assert_eq!(m.csv(), rows.join("\r\n"));
     }
 
     /// Saved by the version before: 40 m by button, 7.105 MHz by frequency.

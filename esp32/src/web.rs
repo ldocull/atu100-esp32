@@ -558,6 +558,7 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  details{margin-top:1rem} summary{cursor:pointer} .mono{font-family:monospace;font-size:.85rem}
  input[type=range]{width:100%} input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:.5rem;font-size:1rem}
  .bands{display:grid;grid-template-columns:repeat(4,1fr);gap:.4rem} .bands button{padding:.6rem 0;background:#444} .bands button.saved{background:#364} .bands button.on{background:#2a5}
+ table{border-collapse:collapse;font-size:.75rem;font-variant-numeric:tabular-nums} th,td{padding:.25rem .5rem .25rem 0;text-align:left;border-bottom:1px solid #333} th{color:#aaa} a{color:#6cf}
  h3{font-size:1rem;margin:1rem 0 .3rem} .note{font-size:.85rem;color:#aaa}
 </style></head><body>
 <h1>ATU-100 <span id="st">connecting…</span></h1>
@@ -579,7 +580,9 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <div class="bands" id="bands"></div>
 <p class="note" id="bnote">Pick the band the radio is on. The last good match there is set again before you transmit, and new ones are saved.</p>
 <details id="memd"><summary>Saved settings</summary>
- <p class="mono" id="mems" style="white-space:pre-line">–</p>
+ <div style="overflow-x:auto"><table id="mems"></table></div>
+ <p class="note" id="memn"></p>
+ <p><a href="/api/memory.csv" download="atu100-tunes.csv">Save as a CSV file (opens in Excel)</a></p>
  <div class="row">
   <button onclick="mem('POST')">Save L/C now</button>
   <button class="off" id="mfb" onclick="memforget(S.band)">Forget band</button>
@@ -644,8 +647,13 @@ function bandshow(){
 }
 async function mem(method,q=''){
  const j=await (await fetch('/api/memory'+q,{method})).json(); if(!j.ok){alert(j.error);return;}
- $('mems').textContent=j.points.map(p=>p.band+(p.freq?' '+(p.freq/1e6).toFixed(3)+' MHz':'')+': L relays '+p.ind+', C relays '+p.cap+
-  (p.sw?' at output':' at input')+(p.swr?', SWR '+p.swr.toFixed(2):'')).join('\n')||'nothing saved yet';
+ // the same table as the file, so the two always agree
+ const rows=(await (await fetch('/api/memory.csv')).text()).trim().split('\r\n').map(r=>r.split(','));
+ $('mems').replaceChildren(...rows.map((r,i)=>{
+  const tr=document.createElement('tr');
+  tr.append(...r.map(x=>{const c=document.createElement(i?'td':'th');c.textContent=x;return c;})); return tr;
+ }));
+ $('memn').textContent=rows.length>1?'':'Nothing saved yet.';
  if(method!='GET')poll();
 }
 function memforget(b){if(confirm('Forget what is saved for '+(b=='all'?'all bands':b)+'?'))mem('DELETE','?band='+b);}
