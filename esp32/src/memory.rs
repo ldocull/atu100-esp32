@@ -28,6 +28,9 @@ const STEADY: u8 = 3;
 /// Wait for the dial to stop before setting relays for a new frequency.
 const SETTLE: Duration = Duration::from_millis(400);
 
+/// Times to send a recall that the tuner, with no RF, did not carry out.
+const TRIES: u8 = 3;
+
 const FORMAT: u8 = 1;
 const RECORD: usize = 12;
 
@@ -118,6 +121,8 @@ pub struct Memory {
     tuned: Option<Tuned>,
     /// a recall is wanted, from this time on
     recall_at: Option<Duration>,
+    /// the recall sent last, until the relays are there, and times sent
+    sent: Option<(Setting, u8)>,
     /// a transmission may be learned
     open: bool,
     /// the transmitter has been off since the last report, so RF belongs to it
@@ -149,6 +154,7 @@ impl Memory {
         let Some(band) = t.band() else {
             self.open = false;
             self.recall_at = None;
+            self.sent = None;
             self.note = format!("{:.3} MHz is outside the bands", t.hz() as f32 / 1e6);
             return;
         };
@@ -157,6 +163,7 @@ impl Memory {
             self.quiet_seen = false;
             self.saved_now = false;
             self.steady = None;
+            self.sent = None;
             self.recall_at = Some(if button { now } else { now + SETTLE });
             self.note = format!("{}: waiting for the transmitter to be off", BANDS[band].name);
         }
@@ -174,6 +181,7 @@ impl Memory {
     /// is due, if any. `idle`: no other command is on its way to the tuner.
     pub fn sample(&mut self, s: &Sample, idle: bool, now: Duration) -> Option<Job> {
         self.learn(s);
+        self.check_sent(s, idle, now);
         let t = self.tuned?;
         let band = t.band()?;
         if !(self.recall_at.is_some_and(|at| now >= at) && s.quiet && !s.hold && idle) {
@@ -198,7 +206,30 @@ impl Memory {
             From::Estimate => format!("{name}: estimated from saved settings nearby"),
             From::Band => format!("{name}: the band's saved setting"),
         };
-        (r.setting != relays).then_some(r.setting)
+        if r.setting == relays {
+            self.sent = None;
+            return None;
+        }
+        self.sent = Some((r.setting, self.sent.map_or(0, |(_, n)| n) + 1));
+        Some(r.setting)
+    }
+
+    /// Did the last recall reach the relays? The PIC skips it when RF came on
+    /// first, and a command can get lost: then recall again.
+    fn check_sent(&mut self, s: &Sample, idle: bool, now: Duration) {
+        let Some((want, n)) = self.sent else { return };
+        if s.setting == want {
+            self.sent = None;
+        } else if !s.quiet {
+            self.sent = Some((want, 0));
+        } else if idle && !s.hold && self.recall_at.is_none() {
+            if n < TRIES {
+                self.recall_at = Some(now);
+            } else {
+                self.sent = None;
+                self.note = "the tuner did not take the saved setting: its PIC firmware may need an update".into();
+            }
+        }
     }
 
     fn learn(&mut self, s: &Sample) {
@@ -235,6 +266,7 @@ impl Memory {
         let Some(band) = t.band() else { return false };
         self.saved_now = true;
         self.recall_at = None;
+        self.sent = None;
         self.age += 1;
         let list = &mut self.bands[band];
         let new = Point { hz: t.hz(), setting, swr, age: self.age };
@@ -388,11 +420,13 @@ mod tests {
         ms: u64,
         relays: Setting,
         sent: Vec<Setting>,
+        /// the PIC carries recalls out
+        obeys: bool,
     }
 
     impl Bench {
         fn new() -> Self {
-            Bench { m: Memory::default(), ms: 0, relays: set(0, 0, false), sent: vec![] }
+            Bench { m: Memory::default(), ms: 0, relays: set(0, 0, false), sent: vec![], obeys: true }
         }
         fn now(&self) -> Duration {
             Duration::from_millis(self.ms)
@@ -411,7 +445,9 @@ mod tests {
             if let Some(job) = self.m.sample(&s, idle, now) {
                 assert!(s.quiet && !s.hold, "relays switched under RF");
                 if let Some(x) = self.m.recalled(&job, job.solve(), self.relays) {
-                    self.relays = x;
+                    if self.obeys {
+                        self.relays = x;
+                    }
                     self.sent.push(x);
                 }
             }
@@ -467,6 +503,44 @@ mod tests {
         assert_eq!(b.m.points(3)[0].setting, M40);
         b.quiet(1);
         assert_eq!(b.sent, [M40]);
+    }
+
+    #[test]
+    fn recalls_again_when_rf_came_first() {
+        let mut b = Bench::new();
+        b.band("40m");
+        b.quiet(1);
+        b.autotune(M40, 113);
+        b.quiet(1);
+        b.relays = M20;
+        b.band("40m");
+        b.obeys = false;
+        b.quiet(1); // sent, but RF comes on and the PIC skips it
+        b.tx(300, 4);
+        assert_eq!(b.sent, [M40]);
+        b.obeys = true;
+        b.quiet(1);
+        assert_eq!((b.relays, b.sent.len()), (M40, 2));
+        // once there, changes by hand are left alone
+        b.quiet(1);
+        b.relays = M30;
+        b.quiet(5);
+        assert_eq!(b.sent.len(), 2);
+    }
+
+    #[test]
+    fn gives_up_on_a_tuner_that_ignores_recalls() {
+        let mut b = Bench::new();
+        b.band("40m");
+        b.quiet(1);
+        b.autotune(M40, 113);
+        b.quiet(1);
+        b.relays = M20;
+        b.band("40m");
+        b.obeys = false;
+        b.quiet(20);
+        assert_eq!(b.sent.len(), TRIES as usize);
+        assert!(b.m.note.contains("PIC firmware"));
     }
 
     #[test]

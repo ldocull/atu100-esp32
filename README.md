@@ -135,8 +135,10 @@ tuning from wherever the relays were. There are three ways to tell it:
 
 How it behaves:
 
-- Relays only switch when the tuner reports no RF. The tuner takes about half
-  a second to act, so give it a second or two after changing band before keying.
+- Relays only switch when there is no RF: the PIC measures again just before
+  it acts, and skips the change at 1 W or more. It takes about half a second, so
+  give it a second or two after changing band before keying, or it autotunes.
+  This needs the PIC firmware from this version as well.
 - A match is saved once SWR has been steady at 2.0 or better for about 1.5 s
   of transmitting, however it was found (Auto, TUNE, or by hand).
 - After a band button or TUNE, one transmission is saved. Later ones aren't,

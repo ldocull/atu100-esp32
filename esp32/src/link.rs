@@ -52,6 +52,9 @@ pub enum Command {
     Bypass(bool),
     Auto(bool),
     SetLc { ind: u8, cap: u8, sw: bool },
+    /// The same, but the PIC measures first and skips it if there is RF. It
+    /// acks either way; firmware that doesn't know it acks and does nothing.
+    SetLcNoRf { ind: u8, cap: u8, sw: bool },
     Wake,
     TextClear,
     TextPut { index: u8, chars: [u8; 2] },
@@ -67,6 +70,7 @@ impl Command {
             Command::Bypass(on) => (3, [on as u8, 0, 0]),
             Command::Auto(on) => (4, [on as u8, 0, 0]),
             Command::SetLc { ind, cap, sw } => (5, [ind & 0x7F, cap & 0x7F, sw as u8]),
+            Command::SetLcNoRf { ind, cap, sw } => (10, [ind & 0x7F, cap & 0x7F, sw as u8]),
             Command::Wake => (6, [0; 3]),
             Command::TextClear => (7, [0; 3]),
             Command::TextPut { index, chars } => (8, [index, chars[0], chars[1]]),

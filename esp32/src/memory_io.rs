@@ -93,10 +93,12 @@ pub fn on_status(shared: &SharedRef, st: &Status, now: Duration) {
     let recall = job.solve(); // may take a moment: not under the lock
     let mut s = shared.lock().unwrap();
     // A command from the web page may have come in meanwhile: that one wins.
-    let idle = s.outbox.pending().is_none() && !s.pic_busy();
-    if let Some(x) = s.mem.recalled(&job, recall, sample.setting).filter(|_| idle) {
+    if s.outbox.pending().is_some() || s.pic_busy() {
+        return;
+    }
+    if let Some(x) = s.mem.recalled(&job, recall, sample.setting) {
         info!("tuning memory: {} -> {x:?}", s.mem.note);
-        s.outbox.push(Command::SetLc { ind: x.ind, cap: x.cap, sw: x.c_out });
+        s.outbox.push(Command::SetLcNoRf { ind: x.ind, cap: x.cap, sw: x.c_out });
     }
 }
 
