@@ -12,7 +12,7 @@
 use std::thread::sleep;
 use std::time::Duration;
 
-use esp_idf_svc::hal::delay::Ets;
+use esp_idf_svc::sys::esp_timer_get_time;
 use esp_idf_svc::hal::gpio::{AnyIOPin, AnyOutputPin, InputOutput, Output, PinDriver};
 
 use crate::hex::{Image, BLANK, EEPROM_BYTES};
@@ -44,9 +44,22 @@ const CONFIG_MASK: [u16; 2] = [0x3FFF, 0x3713];
 const HALF_US: u32 = 20;
 /// Extra reads of a word that fails to verify, to tell a bad read from a bad write.
 const REREADS: usize = 3;
-const T_PROG: Duration = Duration::from_millis(5); // TPINT 2.5 ms typical, 5 ms max
-const T_PROG_CFG: Duration = Duration::from_millis(6); // TPINT config / data 5 ms
-const T_ERASE: Duration = Duration::from_millis(10); // TERAB 5 ms
+const T_PROG_US: u32 = 6_000; // TPINT 2.5 ms typical, 5 ms max
+const T_PROG_CFG_US: u32 = 7_000; // TPINT config / data, 5 ms max
+const T_ERASE_US: u32 = 12_000; // TERAB 5 ms
+/// Whole erase / write / verify passes before giving up.
+const FLASH_PASSES: usize = 2;
+
+/// Busy-wait for at least `us` microseconds. If a wait ends early the PIC is
+/// still busy, ignores the next command, and every later word lands one
+/// address off. The usual delays can end early here: `Ets::delay_us` counts a
+/// per-core cycle counter, so it breaks when the scheduler moves this
+/// (unpinned) task to the other core, and a `sleep` of one 10 ms tick may
+/// last anywhere from 0 to 10 ms. esp_timer is shared by both cores.
+fn wait_us(us: u32) {
+    let start = unsafe { esp_timer_get_time() };
+    while unsafe { esp_timer_get_time() } - start <= us as i64 {}
+}
 
 /// The three control outputs, owned by the link task for the board's lifetime.
 pub struct Control {
@@ -86,18 +99,18 @@ impl<'a> Icsp<'a> {
         dat.set_low()?;
         clk.set_low()?;
         ctl.mclr_rst.set_high()?; // hold the PIC in reset
-        sleep(Duration::from_millis(20));
+        wait_us(20_000);
         ctl.mclr_rst.set_low()?; // release, then raise MCLR to Vpp within microseconds
         ctl.vpp_en.set_high()?;
-        sleep(Duration::from_millis(5)); // TENTH 250 us, plus Vpp rise
+        wait_us(5_000); // TENTH 250 us, plus Vpp rise
         Ok(Icsp { dat, clk, ctl })
     }
 
     fn bit(&mut self, one: bool) {
         let _ = if one { self.dat.set_high() } else { self.dat.set_low() };
-        Ets::delay_us(HALF_US);
+        wait_us(HALF_US);
         let _ = self.clk.set_high();
-        Ets::delay_us(HALF_US);
+        wait_us(HALF_US);
         let _ = self.clk.set_low();
     }
 
@@ -105,7 +118,7 @@ impl<'a> Icsp<'a> {
         for i in 0..6 {
             self.bit(c >> i & 1 == 1);
         }
-        Ets::delay_us(2); // TDLY
+        wait_us(2); // TDLY
     }
 
     fn write_payload(&mut self, data: u16) {
@@ -113,7 +126,7 @@ impl<'a> Icsp<'a> {
         for i in 0..16 {
             self.bit(v >> i & 1 == 1);
         }
-        Ets::delay_us(2);
+        wait_us(2);
     }
 
     fn read_payload(&mut self) -> u16 {
@@ -121,14 +134,14 @@ impl<'a> Icsp<'a> {
         let mut v: u32 = 0;
         for i in 0..16 {
             let _ = self.clk.set_high();
-            Ets::delay_us(HALF_US);
+            wait_us(HALF_US);
             if self.dat.is_high() {
                 v |= 1 << i;
             }
             let _ = self.clk.set_low();
-            Ets::delay_us(HALF_US);
+            wait_us(HALF_US);
         }
-        Ets::delay_us(2);
+        wait_us(2);
         ((v >> 1) & 0x3FFF) as u16
     }
 
@@ -211,22 +224,19 @@ impl<'a> Icsp<'a> {
         sleep(Duration::from_millis(10));
     }
 
-    pub fn program(&mut self, img: &Image, opt: &Options, progress: Progress) -> anyhow::Result<()> {
-        progress("checking device", 0);
-        let id = self.check_device()?;
-        log::info!("PIC16F1938 found, rev {}", id & 0x1F);
-
+    /// One pass: erase, write and verify program memory. Returns the user IDs
+    /// as read after the erase, for the error message if they don't verify.
+    fn write_flash(&mut self, img: &Image, opt: &Options, progress: &mut dyn FnMut(&str, u8)) -> anyhow::Result<[u16; 4]> {
         // erase: with PC in config space this clears program memory, user IDs and config
         progress("erasing", 2);
         self.goto_config();
         self.command(cmd::BULK_ERASE_PROG);
-        sleep(T_ERASE);
+        wait_us(T_ERASE_US);
         if opt.write_eeprom {
             self.command(cmd::BULK_ERASE_DATA);
-            sleep(T_ERASE);
+            wait_us(T_ERASE_US);
         }
 
-        // kept for the error message if the user IDs don't verify below
         let erased_ids = self.read_user_ids();
 
         // program memory, one latch block at a time; blank blocks are skipped
@@ -244,30 +254,13 @@ impl<'a> Icsp<'a> {
                 self.write_payload(w);
                 if i == LATCH_WORDS - 1 {
                     self.command(cmd::BEGIN_INT);
-                    sleep(T_PROG);
+                    wait_us(T_PROG_US);
                 }
                 self.command(cmd::INC_ADDR);
             }
             if (block / LATCH_WORDS) % 16 == 15 {
                 Self::yield_cpu();
                 progress("writing flash", (5 + 45 * block / end) as u8);
-            }
-        }
-
-        // data EEPROM (before config, in case the config enables CPD)
-        if opt.write_eeprom {
-            progress("writing EEPROM", 52);
-            self.command(cmd::RESET_ADDR);
-            for b in &img.eeprom {
-                if let Some(b) = *b {
-                    if b != 0xFF {
-                        self.command(cmd::LOAD_DATA);
-                        self.write_payload(b as u16);
-                        self.command(cmd::BEGIN_INT);
-                        sleep(T_PROG_CFG);
-                    }
-                }
-                self.command(cmd::INC_ADDR);
             }
         }
 
@@ -281,6 +274,7 @@ impl<'a> Icsp<'a> {
                 let again: Vec<u16> = (0..REREADS).map(|_| self.read_word(cmd::READ_PROG)).collect();
                 log::warn!("verify 0x{addr:04X}: want 0x{want:04X}, read 0x{got:04X}, then {again:04X?}");
                 if again.iter().any(|&w| w != want) {
+                    self.log_mismatch(img, addr);
                     anyhow::bail!(
                         "verify failed at 0x{addr:04X}: wrote 0x{want:04X}, read 0x{got:04X}, then {again:04X?} ({bad_reads} bad reads before)"
                     );
@@ -296,6 +290,72 @@ impl<'a> Icsp<'a> {
 
         if bad_reads > 0 {
             log::warn!("{bad_reads} words needed a second read: the ICSP lines are marginal");
+        }
+        Ok(erased_ids)
+    }
+
+    /// Log what sits around a word that failed to verify, and whether it
+    /// matches the image a few addresses away (a lost or extra address step).
+    fn log_mismatch(&mut self, img: &Image, addr: usize) {
+        const N: usize = 16;
+        let base = addr & !(LATCH_WORDS - 1);
+        let n = N.min(img.prog.len() - base);
+        self.command(cmd::RESET_ADDR);
+        self.inc(base);
+        let got: Vec<u16> = (0..n)
+            .map(|_| {
+                let w = self.read_word(cmd::READ_PROG);
+                self.inc(1);
+                w
+            })
+            .collect();
+        log::warn!("0x{base:04X} want {:04X?}", &img.prog[base..base + n]);
+        log::warn!("0x{base:04X} read {got:04X?}");
+        for shift in -16i32..=16 {
+            let from = base as i32 + shift;
+            if shift == 0 || from < 0 || from as usize + n > img.prog.len() {
+                continue;
+            }
+            let same = got.iter().zip(&img.prog[from as usize..]).filter(|(a, b)| a == b).count();
+            if same * 4 >= n * 3 {
+                log::warn!("{same} of {n} words match the image {shift:+} addresses away");
+            }
+        }
+    }
+
+    pub fn program(&mut self, img: &Image, opt: &Options, progress: Progress) -> anyhow::Result<()> {
+        progress("checking device", 0);
+        let id = self.check_device()?;
+        log::info!("PIC16F1938 found, rev {}", id & 0x1F);
+
+        // A write that goes wrong can only be repaired by a fresh erase.
+        let mut pass = 1;
+        let erased_ids = loop {
+            match self.write_flash(img, opt, progress) {
+                Ok(ids) => break ids,
+                Err(e) if pass < FLASH_PASSES => {
+                    log::warn!("pass {pass}: {e}; erasing and writing again");
+                    pass += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        // data EEPROM (before config, in case the config enables CPD)
+        if opt.write_eeprom {
+            progress("writing EEPROM", 52);
+            self.command(cmd::RESET_ADDR);
+            for b in &img.eeprom {
+                if let Some(b) = *b {
+                    if b != 0xFF {
+                        self.command(cmd::LOAD_DATA);
+                        self.write_payload(b as u16);
+                        self.command(cmd::BEGIN_INT);
+                        wait_us(T_PROG_CFG_US);
+                    }
+                }
+                self.command(cmd::INC_ADDR);
+            }
         }
 
         if opt.write_eeprom {
@@ -324,7 +384,7 @@ impl<'a> Icsp<'a> {
                     self.command(cmd::LOAD_PROG);
                     self.write_payload(w);
                     self.command(cmd::BEGIN_INT);
-                    sleep(T_PROG_CFG);
+                    wait_us(T_PROG_CFG_US);
                 }
                 self.command(cmd::INC_ADDR);
             }
@@ -345,7 +405,7 @@ impl<'a> Icsp<'a> {
             self.command(cmd::LOAD_PROG);
             self.write_payload(c.unwrap_or(BLANK));
             self.command(cmd::BEGIN_INT);
-            sleep(T_PROG_CFG);
+            wait_us(T_PROG_CFG_US);
             self.command(cmd::INC_ADDR);
         }
         let (_, got) = self.read_config_space();
