@@ -145,8 +145,9 @@ How it behaves:
   so a radio moved to another band without telling the tuner doesn't spoil
   what is saved. While a program repeats the frequency, saving stays on.
 - With a frequency, settings are kept per 3 kHz, up to 24 per band, and the
-  ones in between are estimated ([how](docs/tuning-memory.md)). With a button
-  there is one per band.
+  ones in between are estimated ([how](docs/tuning-memory.md)). A full band
+  drops the point whose neighbours are closest together, so the points stay
+  spread out. With a button there is one per band.
 - Nothing saved for a band: the relays are left alone.
 - With a different antenna, **Forget** the band, or just tune again.
 

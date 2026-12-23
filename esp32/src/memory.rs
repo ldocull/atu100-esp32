@@ -19,10 +19,13 @@ use std::time::Duration;
 
 use crate::tune_memory::{band_index, cell_of, preset, Learned, Method, Network, Setting, BANDS};
 
-/// Saved settings kept per band; the oldest goes when a new one needs room.
+/// Saved settings kept per band; when full, see [`least_missed`].
 pub const MAX_PER_BAND: usize = 24;
 /// Worst SWR worth saving, x100.
 const GOOD_SWR: u16 = 200;
+/// A match worse than this, x100, says little about the antenna, so estimates
+/// go around it where they can.
+const FAIR_SWR: u16 = 150;
 /// Status frames in a row (about 0.4 s each) with RF and the same relays.
 const STEADY: u8 = 3;
 /// Wait for the dial to stop before setting relays for a new frequency.
@@ -279,8 +282,7 @@ impl Memory {
             Some(p) => *p = new,
             None => {
                 if list.len() >= MAX_PER_BAND {
-                    let oldest = (0..list.len()).min_by_key(|&i| list[i].age).unwrap();
-                    list.swap_remove(oldest);
+                    list.swap_remove(least_missed(list));
                 }
                 list.push(new);
             }
@@ -339,10 +341,8 @@ impl Job {
         if let Some(p) = self.points.iter().find(|p| p.hz != 0 && cell_of(p.hz) == cell_of(hz)) {
             return Recall { setting: p.setting, from: From::Saved(p.swr) };
         }
-        let exact: Vec<Learned> = self
-            .points
+        let exact: Vec<Learned> = worth_using(&self.points)
             .iter()
-            .filter(|p| p.hz != 0)
             .map(|p| Learned { f_hz: p.hz, setting: p.setting, swr: p.swr as f32 / 100.0, age: p.age })
             .collect();
         match preset(&Network::default(), &exact, hz, method(&exact, hz)) {
@@ -350,6 +350,29 @@ impl Job {
             None => Recall { setting: newest.setting, from: From::Band },
         }
     }
+}
+
+/// The point to drop from a full band: the one whose neighbours are closest
+/// together, as an estimate between them replaces it best. That spreads the
+/// points over the band, however much one part of it is used. The outermost
+/// points and the one without a frequency stay.
+fn least_missed(points: &[Point]) -> usize {
+    let mut by_hz: Vec<usize> = (0..points.len()).filter(|&i| points[i].hz != 0).collect();
+    by_hz.sort_by_key(|&i| points[i].hz);
+    by_hz
+        .windows(3)
+        .min_by_key(|w| (points[w[2]].hz - points[w[0]].hz, points[w[1]].age))
+        .map_or(0, |w| w[1])
+}
+
+/// The points to estimate from. Working out the antenna takes each saved
+/// setting for a perfect match, so a poor one between two better ones would
+/// only spoil the line. Beyond the better ones it is still the best there is.
+fn worth_using(points: &[Point]) -> Vec<Point> {
+    let fair = |p: &&Point| p.hz != 0 && p.swr <= FAIR_SWR; // 0 = saved by hand
+    let low = points.iter().filter(fair).map(|p| p.hz).min().unwrap_or(u32::MAX);
+    let high = points.iter().filter(fair).map(|p| p.hz).max().unwrap_or(0);
+    points.iter().filter(|p| p.hz != 0 && (fair(p) || p.hz < low || p.hz > high)).copied().collect()
 }
 
 /// Between two points, a straight line. Beyond the last one, a line only as
@@ -703,16 +726,82 @@ mod tests {
     }
 
     #[test]
-    fn full_band_drops_the_oldest() {
+    fn full_band_stays_spread_out() {
         let mut m = Memory::default();
-        for i in 0..=MAX_PER_BAND as u32 {
-            m.report(Tuned::Freq(7_000_000 + i * 6_000), Duration::ZERO);
-            m.save(M40, 110);
+        let mut save = |t, s| {
+            m.report(t, Duration::ZERO);
+            m.save(s, 110);
+        };
+        save(Tuned::Band(1), M20);
+        for hz in [3_500_000, 3_600_000, 3_700_000, 3_800_000, 3_900_000, 3_999_000] {
+            save(Tuned::Freq(hz), M40);
         }
-        assert_eq!(m.points(3).len(), MAX_PER_BAND);
-        assert!(m.points(3).iter().all(|p| p.hz != 7_000_000));
-        m.forget(Some(3));
-        assert!(m.points(3).is_empty() && m.take_dirty().len() == 1);
+        // then a lot of operating in one corner
+        for i in 0..100 {
+            save(Tuned::Freq(3_800_000 + (i * 7 % 33) * 3_000), M40);
+        }
+        let p = m.points(1);
+        assert_eq!(p.len(), MAX_PER_BAND);
+        for hz in [0, 3_500_000, 3_600_000, 3_700_000, 3_999_000] {
+            assert!(p.iter().any(|p| p.hz == hz), "{hz} is gone");
+        }
+        m.forget(Some(1));
+        assert!(m.points(1).is_empty() && m.take_dirty().len() == 1);
+    }
+
+    #[test]
+    fn estimates_go_around_poor_matches() {
+        let p = |hz, swr| Point { hz, setting: M40, swr, age: 0 };
+        let used = |v: &[Point]| worth_using(v).iter().map(|p| p.hz).collect::<Vec<_>>();
+        assert_eq!(used(&[p(0, 110), p(3_600_000, 110), p(3_700_000, 180), p(3_800_000, 0)]), [3_600_000, 3_800_000]);
+        // past the last good one, poor is better than far away
+        assert_eq!(used(&[p(3_550_000, 110), p(3_600_000, 110), p(3_900_000, 180)]).len(), 3);
+        assert_eq!(used(&[p(3_550_000, 180), p(3_600_000, 170)]).len(), 2);
+    }
+
+    /// 80 m dipole: a poor match saved between two good ones. The estimate
+    /// next to it must follow the good ones.
+    #[test]
+    fn a_poor_match_does_not_spoil_its_neighbours() {
+        use crate::tune_memory::cx;
+        let net = Network::default();
+        let z = |f: f32| {
+            let u = f / 3.7e6;
+            cx(60.0 * u * u, 14.0 * 60.0 * (u - 1.0 / u))
+        };
+        let good = |hz: u32| {
+            let (setting, swr) = net.best_setting(hz as f32, z(hz as f32));
+            Point { hz, setting, swr: (swr * 100.0) as u16, age: 1 }
+        };
+        // detuned until SWR is around 1.8
+        let mut poor = good(3_700_000);
+        while net.swr(poor.setting, 3.7e6, z(3.7e6)) < 1.7 {
+            poor.setting.cap += 1;
+        }
+        poor.swr = (net.swr(poor.setting, 3.7e6, z(3.7e6)) * 100.0) as u16;
+        assert!((170..=GOOD_SWR).contains(&poor.swr), "{}", poor.swr);
+        let at = 3_706_000;
+        let swr = |points: Vec<Point>| {
+            let r = Job { tuned: Tuned::Freq(at), points }.solve();
+            net.swr(r.setting, at as f32, z(at as f32))
+        };
+        let with = swr(vec![good(3_600_000), poor, good(3_800_000)]);
+        assert!(with < 1.3, "{with}");
+        assert!(swr(vec![poor, good(3_800_000)]) > with + 0.2, "the test proves nothing");
+    }
+
+    /// Saved by the version before: 40 m by button, 7.105 MHz by frequency.
+    #[test]
+    fn reads_what_is_already_in_the_flash() {
+        let old = [
+            1, 0, 0, 0, 0, 4, 32, 113, 0, 1, 0, 0, 0, //
+            0xE8, 0x69, 0x6C, 0, 0, 12 | 0x80, 110, 0, 2, 0, 0, 0,
+        ];
+        let mut m = Memory::default();
+        assert!(m.load(3, &old));
+        assert_eq!(m.points(3)[0], Point { hz: 0, setting: M40, swr: 113, age: 1 });
+        assert_eq!(m.points(3)[1], Point { hz: 7_105_000, setting: M30, swr: 110, age: 2 });
+        assert_eq!(encode(m.points(3)), old);
     }
 
     #[test]
