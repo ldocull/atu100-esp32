@@ -1,7 +1,6 @@
 //! HTTP server: status page, JSON status, commands, the PIC programmer,
-//! the stored PIC firmware (automatic update) and Wi-Fi setup.
-
-use std::time::Duration;
+//! the stored PIC firmware (automatic update), updates of the ESP32's own
+//! firmware and Wi-Fi setup.
 
 use anyhow::Result;
 use esp_idf_svc::http::server::{Configuration, EspHttpConnection, EspHttpServer, Request};
@@ -12,7 +11,7 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use crate::hex::{self, Image};
 use crate::icsp::Options;
 use crate::link::{flags, Command};
-use crate::{store, wifi, PicJob, SharedRef};
+use crate::{ota, store, wifi, PicJob, SharedRef};
 
 /// Largest hex upload accepted (a full PIC16F1938 image is about 90 kB).
 const MAX_HEX: usize = 160 * 1024;
@@ -33,7 +32,7 @@ fn reply_json(req: Req, code: u16, body: &str) -> Result<()> {
 pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpServer<'static>> {
     let mut server = EspHttpServer::new(&Configuration {
         stack_size: 10240,
-        max_uri_handlers: 16,
+        max_uri_handlers: 20,
         ..Default::default()
     })?;
 
@@ -157,6 +156,51 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpSe
         })?;
     }
 
+    // ---- The ESP32's own firmware
+
+    server.fn_handler("/api/esp/firmware", Method::Get, |req| reply_json(req, 200, &esp_json()))?;
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/esp/firmware", Method::Post, move |mut req| {
+            if let Err((code, e)) = esp_claim(&req, &shared) {
+                return reply_json(req, code, &error_json(&e));
+            }
+            match receive_firmware(&mut req) {
+                Ok(b) => {
+                    log::info!("ESP32 firmware {} built {} stored, restarting", b.version, b.built);
+                    esp_restarting(&shared);
+                    reply_json(req, 200, &format!("{{\"ok\":true,\"restart\":true,\"new\":{}}}", build_json(Some(&b))))
+                }
+                Err((code, e)) => {
+                    log::warn!("ESP32 update: {e}");
+                    shared.lock().unwrap().esp_update = false;
+                    reply_json(req, code, &error_json(&e))
+                }
+            }
+        })?;
+    }
+
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/esp/rollback", Method::Post, move |req| {
+            if let Err((code, e)) = esp_claim(&req, &shared) {
+                return reply_json(req, code, &error_json(&e));
+            }
+            match ota::go_back() {
+                Ok(b) => {
+                    log::info!("going back to ESP32 firmware {} built {}", b.version, b.built);
+                    esp_restarting(&shared);
+                    reply_json(req, 200, &format!("{{\"ok\":true,\"restart\":true,\"new\":{}}}", build_json(Some(&b))))
+                }
+                Err(e) => {
+                    shared.lock().unwrap().esp_update = false;
+                    reply_json(req, 409, &error_json(&e.to_string()))
+                }
+            }
+        })?;
+    }
+
     // ---- Wi-Fi
 
     {
@@ -201,7 +245,8 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpSe
                 Ok(()) => {
                     log::info!("Wi-Fi network set to '{}', restarting", ssid.trim());
                     reply_json(req, 200, "{\"ok\":true,\"restart\":true}")?;
-                    restart_soon();
+                    ota::confirm(); // someone reached this page: new firmware works
+                    ota::restart_soon();
                     Ok(())
                 }
             }
@@ -214,7 +259,8 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpSe
             Ok(()) => {
                 log::info!("saved Wi-Fi network forgotten, restarting");
                 reply_json(req, 200, "{\"ok\":true,\"restart\":true}")?;
-                restart_soon();
+                ota::confirm();
+                ota::restart_soon();
                 Ok(())
             }
         })?;
@@ -223,12 +269,87 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpSe
     Ok(server)
 }
 
-/// Restart after the reply has had time to reach the browser.
-fn restart_soon() {
-    let _ = std::thread::Builder::new().stack_size(2048).spawn(|| {
-        std::thread::sleep(Duration::from_millis(1000));
-        esp_idf_svc::hal::reset::restart();
-    });
+/// Checks that an ESP32 update may start now, and keeps the PIC programmer
+/// off until it is over.
+fn esp_claim(req: &Req, shared: &SharedRef) -> Result<(), (u16, String)> {
+    // A web page from elsewhere cannot send this header without asking the
+    // module first (CORS), so it cannot slip firmware in through a browser.
+    if req.header("X-ATU-Update").is_none() {
+        return Err((400, "send the header X-ATU-Update: 1".into()));
+    }
+    if ota::on_trial() {
+        return Err((409, "new firmware has just started and is still being checked: try again in a minute".into()));
+    }
+    let mut s = shared.lock().unwrap();
+    if s.esp_update {
+        return Err((409, "the module is about to restart".into()));
+    }
+    if s.pic_busy() {
+        return Err((409, "the PIC is being programmed: try again when it is done".into()));
+    }
+    if s.rf() {
+        return Err((409, "stop transmitting first".into()));
+    }
+    s.esp_update = true;
+    Ok(())
+}
+
+/// New firmware is in place: say so on the tuner's display and restart.
+fn esp_restarting(shared: &SharedRef) {
+    shared.lock().unwrap().outbox.push_text(&["Module", "restarting"], 10);
+    ota::restart_soon();
+}
+
+/// Write an uploaded .bin file into the idle app slot, 4 kB at a time.
+fn receive_firmware(req: &mut Req) -> Result<ota::Build, (u16, String)> {
+    let len: usize = req.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let max = ota::max_size();
+    if len < ota::HEAD_LEN || len > max {
+        return Err((413, format!("send the .bin file as the request body (max {max} bytes)")));
+    }
+    let failed = |e: anyhow::Error| (500u16, format!("update failed: {e}"));
+    let mut buf = vec![0u8; 4096];
+    let mut left = len;
+    let mut update = None;
+    let mut build = None;
+    while left > 0 {
+        let want = left.min(buf.len());
+        let mut got = 0;
+        while got < want {
+            let n = req.read(&mut buf[got..want]).map_err(|e| (400u16, format!("upload failed: {e:?}")))?;
+            if n == 0 {
+                return Err((400, "upload cut short".into()));
+            }
+            got += n;
+        }
+        if update.is_none() {
+            // nothing is erased until the file is known to be the right kind
+            build = Some(ota::identify(&buf[..want]).map_err(|e| (400u16, e))?);
+            update = Some(ota::begin().map_err(failed)?);
+        }
+        update.as_mut().unwrap().write(&buf[..want]).map_err(failed)?;
+        left -= want;
+    }
+    update.unwrap().finish().map_err(|e| (400u16, e.to_string()))?;
+    Ok(build.unwrap())
+}
+
+fn build_json(b: Option<&ota::Build>) -> String {
+    b.map(|b| format!("{{\"version\":\"{}\",\"built\":\"{}\"}}", json_escape(&b.version), json_escape(&b.built)))
+        .unwrap_or_else(|| "null".into())
+}
+
+fn esp_json() -> String {
+    let i = ota::info();
+    format!(
+        "{{\"ok\":true,\"running\":{},\"slot\":\"{}\",\"trial\":{},\"fallback\":{},\"previous\":{},\"failed\":{}}}",
+        build_json(i.running.as_ref()),
+        json_escape(&i.slot),
+        i.trial,
+        i.fallback,
+        build_json(i.previous.as_ref()),
+        build_json(i.failed.as_ref()),
+    )
 }
 
 /// Parse an uploaded .hex file line by line, 1 kB at a time.
@@ -274,6 +395,9 @@ fn queue_job(shared: &SharedRef, job: PicJob) -> (u16, String) {
     let mut s = shared.lock().unwrap();
     if s.pic.job.is_some() || s.pic.state == "busy" {
         return (409, error_json("the programmer is busy"));
+    }
+    if s.esp_update {
+        return (409, error_json("the module is updating its own firmware"));
     }
     s.pic.job = Some(job);
     s.pic.state = "queued";
@@ -419,7 +543,7 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  .tile span{font-size:.8rem;color:#aaa}
  .row{display:flex;gap:.5rem;margin:.8rem 0;flex-wrap:wrap}
  button{flex:1;padding:.7rem;font-size:1rem;border:0;border-radius:.5rem;background:#2a5;color:#fff}
- button.off{background:#444} button.warn{background:#a52}
+ button:disabled{opacity:.4} button.off{background:#444} button.warn{background:#a52}
  #st{font-size:.85rem;color:#aaa} .bad{color:#f66!important}
  details{margin-top:1rem} summary{cursor:pointer} .mono{font-family:monospace;font-size:.85rem}
  input[type=range]{width:100%} input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:.5rem;font-size:1rem}
@@ -462,6 +586,16 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <button class="warn" onclick="program()">Program PIC</button>
  </div>
  <p id="pst" class="mono">–</p>
+</details>
+<details id="esd"><summary>Module firmware (ESP32)</summary>
+ <p class="mono" id="ess">–</p>
+ <p><input type="file" id="binf" accept=".bin"></p>
+ <div class="row">
+  <button id="esu" onclick="espup()">Update module</button>
+  <button id="esb" class="off" onclick="espback()">Go back to previous</button>
+ </div>
+ <p id="esp" class="mono"></p>
+ <p class="note">Pick atu100-esp32.bin from the build. The module restarts with it, and keeps it only if it gets back on Wi-Fi; otherwise it returns to the firmware it runs now. Don't switch it off for a minute after the restart.</p>
 </details>
 <details id="wfd"><summary>Wi-Fi</summary>
  <p class="mono" id="wfs">–</p>
@@ -544,6 +678,50 @@ async function forget(){
  const j=await (await fetch('/api/wifi/forget',{method:'POST'})).json();
  $('wfs').textContent=j.ok?'forgotten: restarting':j.error;
 }
-poll();setInterval(poll,1000);picpoll();wifishow();
+const bn=b=>b?b.version+' built '+b.built+' UTC':'none';
+let E=null,upd=false;
+async function espget(ms){return (await fetch('/api/esp/firmware',{signal:AbortSignal.timeout(ms||4000)})).json();}
+function espshow(j){
+ E=j; const e=$('ess'); e.style.whiteSpace='pre-line';
+ e.textContent='running: '+bn(j.running)+'\nprevious: '+bn(j.previous)+
+  (j.failed?'\ndid not start: '+bn(j.failed):'')+(j.trial?'\nnew firmware, being checked…':'')+
+  (j.fallback?'':'\nno fallback: flash the module once over USB');
+ $('esb').disabled=!j.previous||j.trial; $('esu').disabled=j.trial;
+}
+function espmsg(t,bad){$('esp').textContent=t;$('esp').className='mono'+(bad?' bad':'');}
+function espsend(url,body){
+ return new Promise((ok,no)=>{
+  const x=new XMLHttpRequest(); x.open('POST',url); x.setRequestHeader('X-ATU-Update','1');
+  x.upload.onprogress=e=>espmsg(e.loaded<e.total?'uploading… '+Math.round(100*e.loaded/e.total)+'%':'sent; the module is checking it…');
+  x.onload=()=>{try{const j=JSON.parse(x.responseText);j.ok?ok(j):no(j.error);}catch(e){no('unexpected reply');}};
+  x.onerror=()=>no('the connection was lost'); x.send(body);
+ });
+}
+async function espdo(url,body){
+ upd=true; $('esu').disabled=$('esb').disabled=true;
+ try{
+  const old=E.running, want=(await espsend(url,body)).new;
+  const is=(a,b)=>a&&b&&a.version==b.version&&a.built==b.built;
+  espmsg('installed: restarting…');
+  const t0=Date.now(); let seen=false;
+  while(Date.now()-t0<330000){
+   await new Promise(r=>setTimeout(r,2000));
+   let j; try{j=await espget(3000);}catch(e){seen=true;continue;}
+   if(is(j.running,want)&&(seen||!is(old,want))){
+    espshow(j);
+    if(!j.trial){espmsg('done: running '+bn(j.running));return;}
+    espmsg('new firmware is running, being checked…');
+   }else if(is(j.failed,want)){espshow(j);espmsg('the new firmware did not work: back on '+bn(j.running),true);return;}
+  }
+  espmsg('no answer yet. Its address may have changed: see the tuner\'s display.',true);
+ }catch(e){espmsg('not updated: '+e,true);}
+ finally{upd=false;espget().then(espshow).catch(()=>{});}
+}
+function espup(){
+ const f=binf.files[0]; if(!f){alert('Choose atu100-esp32.bin first');return;}
+ if(confirm('Update the module with '+f.name+'?'))espdo('/api/esp/firmware',f);
+}
+function espback(){if(confirm('Go back to '+bn(E.previous)+'?'))espdo('/api/esp/rollback',null);}
+poll();setInterval(()=>{if(!upd)poll();},1000);picpoll();wifishow();espget().then(espshow).catch(()=>{});
 </script></body></html>
 "##;

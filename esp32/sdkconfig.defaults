@@ -4,3 +4,6 @@ CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=8192
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 # 4 MB flash: needed by the OTA partition table
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Wi-Fi updates: new firmware runs on trial, and the bootloader goes back to
+# the previous one if it is not confirmed (src/ota.rs)
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

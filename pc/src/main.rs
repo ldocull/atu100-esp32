@@ -9,6 +9,7 @@
 mod api;
 mod bridge;
 mod discover;
+mod esp_update;
 mod live;
 mod settings;
 
@@ -24,6 +25,7 @@ use settings::Settings;
 enum Tab {
     Tuner,
     Firmware,
+    Module,
     Wifi,
     Bridge,
     Log,
@@ -42,11 +44,22 @@ struct App {
     // Firmware tab
     hex_path: String,
     write_eeprom: bool,
+    // Module firmware tab
+    bin_path: String,
+    bin: Option<BinFile>,
+    confirm_back: bool,
     // Wi-Fi tab
     new_ssid: String,
     new_psk: String,
     // Bridge tab
     port_edit: String,
+}
+
+/// The chosen .bin file, read again when it changes on disk.
+struct BinFile {
+    path: String,
+    modified: Option<std::time::SystemTime>,
+    build: std::result::Result<api::Build, String>,
 }
 
 const GOOD: Color32 = Color32::from_rgb(90, 200, 120);
@@ -72,6 +85,9 @@ impl App {
             man_cap: 0,
             man_sw: false,
             write_eeprom: false,
+            bin_path: default_bin(),
+            bin: None,
+            confirm_back: false,
             new_ssid: String::new(),
             new_psk: String::new(),
         };
@@ -117,6 +133,7 @@ impl App {
         l.firmware = None;
         l.wifi = None;
         l.pic_job = None;
+        l.esp = None;
     }
 
     /// Run a request to the module in the background and log the result.
@@ -203,6 +220,7 @@ impl App {
             for (t, name) in [
                 (Tab::Tuner, "Tuner"),
                 (Tab::Firmware, "PIC firmware"),
+                (Tab::Module, "Module firmware"),
                 (Tab::Wifi, "Wi-Fi"),
                 (Tab::Bridge, "Bridge"),
                 (Tab::Log, "Log"),
@@ -418,6 +436,149 @@ impl App {
         }
     }
 
+    /// What is in the chosen .bin file.
+    fn bin_build(&mut self) -> std::result::Result<api::Build, String> {
+        let modified = std::fs::metadata(&self.bin_path).and_then(|m| m.modified()).ok();
+        if let Some(b) = self.bin.as_ref().filter(|b| b.path == self.bin_path && b.modified == modified) {
+            return b.build.clone();
+        }
+        let build = match std::fs::read(&self.bin_path) {
+            Ok(d) => api::Build::from_image(&d)
+                .ok_or_else(|| "not ATU-100 module firmware, or too old for Wi-Fi updates".to_string()),
+            Err(_) => Err("choose atu100-esp32.bin".into()),
+        };
+        self.bin = Some(BinFile { path: self.bin_path.clone(), modified, build: build.clone() });
+        build
+    }
+
+    fn update_module(&self, job: esp_update::Job, ctx: egui::Context) {
+        let client = self.live.lock().unwrap().client();
+        if let Some(c) = client {
+            esp_update::start(self.live.clone(), c, job, ctx);
+        }
+    }
+
+    fn module_tab(&mut self, ui: &mut egui::Ui) {
+        let (connected, esp, job, pic) = {
+            let l = self.live.lock().unwrap();
+            (l.connected, l.esp.clone(), l.esp_job.clone(), l.pic_job.clone())
+        };
+        ui.label("Firmware of the ESP32 module itself. The tuner's own firmware is on the PIC firmware tab.");
+        ui.add_space(6.0);
+        let running_job = job.as_ref().is_some_and(|j| j.ok.is_none());
+        let info = match esp {
+            Some(Ok(f)) => Some(f),
+            Some(Err(e)) if connected && !running_job => {
+                if e.contains("404") {
+                    ui.colored_label(WARN, "The module's firmware is too old for Wi-Fi updates. Flash it once over USB.");
+                } else {
+                    ui.colored_label(BAD, e);
+                }
+                None
+            }
+            _ => {
+                if !connected && !running_job {
+                    ui.label("Not connected to the module.");
+                }
+                None
+            }
+        };
+        if let Some(f) = &info {
+            let show = |b: &Option<api::Build>| b.as_ref().map(|b| b.to_string()).unwrap_or_else(|| "-".into());
+            egui::Grid::new("esp").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.label("Running:");
+                ui.label(show(&f.running));
+                ui.end_row();
+                ui.label("Previous:");
+                ui.label(show(&f.previous));
+                ui.end_row();
+                if f.failed.is_some() {
+                    ui.label("Did not start:");
+                    ui.colored_label(BAD, show(&f.failed));
+                    ui.end_row();
+                }
+            });
+            if f.trial {
+                ui.colored_label(WARN, "New firmware, still being checked.");
+            }
+            if !f.fallback {
+                ui.colored_label(WARN, "The module cannot go back to old firmware by itself. Flash it once over USB to add that.");
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(".bin file:");
+            ui.add(egui::TextEdit::singleline(&mut self.bin_path).desired_width(360.0));
+            if ui.button("Browse…").clicked() {
+                let mut dlg = rfd::FileDialog::new().add_filter("ESP32 firmware", &["bin"]);
+                if let Some(d) = PathBuf::from(&self.bin_path).parent().filter(|d| d.is_dir()) {
+                    dlg = dlg.set_directory(d);
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.bin_path = p.display().to_string();
+                }
+            }
+        });
+        let file = self.bin_build();
+        match &file {
+            Ok(b) if info.as_ref().is_some_and(|f| f.running.as_ref() == Some(b)) => {
+                ui.label(format!("In the file: {b} (the module runs this)"));
+            }
+            Ok(b) => {
+                ui.label(format!("In the file: {b}"));
+            }
+            Err(e) => {
+                ui.colored_label(WARN, e);
+            }
+        }
+
+        ui.add_space(6.0);
+        let pic_busy = pic.is_some_and(|j| j.state == "busy" || j.state == "queued");
+        let ready = connected && !running_job && !pic_busy && info.as_ref().is_some_and(|f| !f.trial);
+        ui.horizontal(|ui| {
+            let update = ui
+                .add_enabled(ready && file.is_ok(), egui::Button::new("Update module"))
+                .on_hover_text("Sends the file and restarts the module. If the new firmware does not get back on Wi-Fi, the module returns to the one it runs now.");
+            if update.clicked() {
+                match std::fs::read(&self.bin_path) {
+                    Ok(bin) => self.update_module(esp_update::Job::Install(bin), ui.ctx().clone()),
+                    Err(e) => self.live.lock().unwrap().log(format!("cannot read {}: {e}", self.bin_path)),
+                }
+            }
+            let can_go_back = ready && info.as_ref().is_some_and(|f| f.previous.is_some());
+            if !self.confirm_back {
+                if ui.add_enabled(can_go_back, egui::Button::new("Go back to previous")).clicked() {
+                    self.confirm_back = true;
+                }
+            } else {
+                ui.label("Go back?");
+                if ui.add_enabled(can_go_back, egui::Button::new("Yes")).clicked() {
+                    self.confirm_back = false;
+                    self.update_module(esp_update::Job::GoBack, ui.ctx().clone());
+                }
+                if ui.button("No").clicked() {
+                    self.confirm_back = false;
+                }
+            }
+        });
+
+        if let Some(j) = job {
+            ui.add_space(8.0);
+            let col = match j.ok {
+                Some(true) => GOOD,
+                Some(false) => BAD,
+                None => WARN,
+            };
+            ui.colored_label(col, &j.msg);
+            if let Some(p) = j.progress {
+                ui.add(egui::ProgressBar::new(p).show_percentage());
+            } else if j.ok.is_none() {
+                ui.spinner();
+            }
+        }
+    }
+
     fn wifi_tab(&mut self, ui: &mut egui::Ui) {
         let (connected, w) = {
             let l = self.live.lock().unwrap();
@@ -563,6 +724,12 @@ fn big(ui: &mut egui::Ui, label: &str, value: Option<String>, col: Color32) {
     });
 }
 
+/// The ESP32 build output (build-all.bat), if it is on this PC.
+fn default_bin() -> String {
+    let p = "D:\\atu-tgt\\atu100-esp32.bin";
+    if std::path::Path::new(p).is_file() { p.into() } else { String::new() }
+}
+
 /// The PIC build output, if this app sits in the project folder.
 fn default_hex() -> String {
     let candidates = [
@@ -590,6 +757,7 @@ impl eframe::App for App {
             match self.tab {
                 Tab::Tuner => self.tuner_tab(ui),
                 Tab::Firmware => self.firmware_tab(ui),
+                Tab::Module => self.module_tab(ui),
                 Tab::Wifi => self.wifi_tab(ui),
                 Tab::Bridge => self.bridge_tab(ui),
                 Tab::Log => self.log_tab(ui),

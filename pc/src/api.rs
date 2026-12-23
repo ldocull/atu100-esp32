@@ -51,6 +51,46 @@ pub struct Firmware {
     pub note: String,
 }
 
+/// One build of the module's own firmware.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Build {
+    pub version: String,
+    /// UTC
+    pub built: String,
+}
+
+impl std::fmt::Display for Build {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} built {} UTC", self.version, self.built)
+    }
+}
+
+impl Build {
+    /// Reads the app descriptor at the start of an ESP32 .bin file, with the
+    /// same checks as the module (esp32/src/ota.rs).
+    pub fn from_image(bin: &[u8]) -> Option<Build> {
+        let d = bin.get(32..32 + 256)?;
+        let text = |at: usize, len: usize| {
+            d[at..at + len].iter().take_while(|&&b| b != 0).map(|&b| b as char).collect::<String>()
+        };
+        (bin[0] == 0xE9 && d[..4] == 0xABCD_5432u32.to_le_bytes() && text(48, 32) == "atu100-esp32")
+            .then(|| Build { version: text(16, 32), built: format!("{} {}", text(96, 16), text(80, 16)) })
+    }
+}
+
+/// GET /api/esp/firmware: the module's own firmware.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct EspFirmware {
+    pub running: Option<Build>,
+    /// just updated, and not yet sure to be kept
+    pub trial: bool,
+    /// the module can go back by itself when an update does not start
+    pub fallback: bool,
+    pub previous: Option<Build>,
+    /// an update that was tried and given up
+    pub failed: Option<Build>,
+}
+
 /// GET /api/wifi
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Wifi {
@@ -158,6 +198,53 @@ impl Client {
 
     pub fn firmware(&self) -> Result<Firmware> {
         self.get_json("/api/pic/firmware")
+    }
+
+    pub fn esp_firmware(&self) -> Result<EspFirmware> {
+        self.get_json("/api/esp/firmware")
+    }
+
+    /// Send new firmware for the module itself. `progress` gets the number
+    /// of bytes sent. Returns the build it restarts with.
+    pub fn update_esp(&self, bin: &[u8], progress: impl FnMut(usize)) -> Result<Build> {
+        struct Counting<'a, F>(&'a [u8], usize, F);
+        impl<F: FnMut(usize)> std::io::Read for Counting<'_, F> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let max = buf.len().min(4096);
+                let n = std::io::Read::read(&mut self.0, &mut buf[..max])?;
+                self.1 += n;
+                (self.2)(self.1);
+                Ok(n)
+            }
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(300)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut body = Counting(bin, 0, progress);
+        let r = agent
+            .post(format!("{}/api/esp/firmware", self.base))
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", bin.len().to_string())
+            .header("X-ATU-Update", "1")
+            .send(ureq::SendBody::from_reader(&mut body));
+        Self::new_build(r)
+    }
+
+    /// Restart the module with the firmware it ran before.
+    pub fn esp_go_back(&self) -> Result<Build> {
+        let url = format!("{}/api/esp/rollback", self.base);
+        Self::new_build(self.agent.post(url).header("X-ATU-Update", "1").send_empty())
+    }
+
+    fn new_build(r: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Build> {
+        #[derive(Deserialize)]
+        struct New {
+            new: Build,
+        }
+        serde_json::from_str::<New>(&Self::finish(r)?).map(|n| n.new).map_err(|e| e.to_string())
     }
 
     pub fn wifi(&self) -> Result<Wifi> {

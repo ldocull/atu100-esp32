@@ -9,6 +9,7 @@
 //! - PIC firmware uploaded to /api/pic/firmware is kept in flash and
 //!   programmed into the PIC automatically whenever the PIC's firmware
 //!   fingerprint differs (and no RF is present).
+//! - The ESP32's own firmware is updated over Wi-Fi too (ota.rs).
 //! - Wi-Fi with a setup access point; the IP address is shown on the
 //!   tuner's display. Web page at http://<ip>/.
 
@@ -17,6 +18,7 @@ mod icsp;
 mod link;
 mod oled;
 mod oled_core;
+mod ota;
 mod store;
 mod web;
 mod wifi;
@@ -73,6 +75,8 @@ pub struct Shared {
     pub quiet_since: Option<Instant>,
     /// display type the PIC reported (EEPROM cell 1)
     pub disp_type: u8,
+    /// new ESP32 firmware is arriving or waiting for the restart: leave the PIC alone
+    pub esp_update: bool,
 }
 
 pub enum PicJob {
@@ -111,6 +115,16 @@ impl Shared {
         self.last_rx.is_some_and(|t| t.elapsed() < ONLINE_TIMEOUT)
     }
 
+    /// RF present or a tune running, as far as the PIC tells us.
+    pub fn rf(&self) -> bool {
+        self.online() && self.status.is_some_and(|s| s.busy())
+    }
+
+    /// The PIC is being programmed, or is about to be.
+    pub fn pic_busy(&self) -> bool {
+        self.pic.job.is_some() || matches!(self.pic.state, "queued" | "busy")
+    }
+
     /// Fingerprint of the firmware in the PIC, from its status frames.
     pub fn pic_fp(&self) -> Option<u64> {
         self.status.and_then(|s| s.user_id).map(hex::user_ids_to_fp)
@@ -136,12 +150,18 @@ struct Bus {
     led: PinDriver<'static, AnyOutputPin, Output>,
 }
 
+// Name, version and build time in the image, where ota.rs reads them.
+#[allow(unexpected_cfgs)]
+mod app_desc {
+    esp_idf_svc::sys::esp_app_desc!(true);
+}
+
 pub type SharedRef = Arc<Mutex<Shared>>;
 
 fn main() -> Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    log_running_slot();
+    ota::start_guard();
 
     let p = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;
@@ -167,7 +187,9 @@ fn main() -> Result<()> {
         link_up: false,
         quiet_since: None,
         disp_type: 2,
+        esp_update: false,
     }));
+    ota::set_shared(shared.clone());
 
     // ---- PROG header: control outputs first, in their safe state
     let mut ctl = Control {
@@ -203,8 +225,27 @@ fn main() -> Result<()> {
     // ---- Keep Wi-Fi up, and keep the display informed
     let mut last_try = Instant::now();
     let mut last_setup_msg = Instant::now();
+    let mut healthy_since: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        if ota::on_trial() {
+            // Keep new firmware once it can be reached the way it is set up
+            // to be. The setup access point standing in for a network that
+            // could not be joined does not count.
+            let reachable = {
+                let s = shared.lock().unwrap();
+                match s.wifi.mode {
+                    "client" => wifi.is_connected().unwrap_or(false),
+                    "setup" => s.wifi.ssid.is_empty(),
+                    _ => false,
+                }
+            };
+            if !reachable {
+                healthy_since = None;
+            } else if healthy_since.get_or_insert_with(Instant::now).elapsed() >= ota::HEALTHY_FOR {
+                ota::confirm();
+            }
+        }
         let mode = shared.lock().unwrap().wifi.mode;
         match mode {
             "client" => {
@@ -228,6 +269,7 @@ fn main() -> Result<()> {
                     last_try = Instant::now();
                     if wifi.connect().is_ok() {
                         info!("network reachable again: restarting in normal mode");
+                        ota::confirm(); // a restart would end the trial, and Wi-Fi works
                         std::thread::sleep(Duration::from_millis(500));
                         esp_idf_svc::hal::reset::restart();
                     }
@@ -352,7 +394,8 @@ fn heartbeat(t: Duration, wifi_ok: bool, tuner: bool) -> bool {
 /// Decide whether to start an automatic update (or an ICSP look at a
 /// silent PIC). Called twice a second from the link task.
 fn auto_update_check(s: &mut Shared, boot: Instant) -> Option<PicJob> {
-    if s.pic.job.is_some() || s.pic.state == "busy" {
+    // While new ESP32 firmware is on trial the module may restart at any time.
+    if s.pic_busy() || s.esp_update || ota::on_trial() {
         return None;
     }
     if !s.online() {
@@ -519,18 +562,4 @@ fn draw_blank_hint(bus: &mut Bus, shared: &SharedRef, d: oled::DisplaySettings) 
         warn!("OLED: {e}");
     }
     let _ = bus.ctl.mclr_rst.set_low();
-}
-
-/// Logs which app slot is running (ota_0 / ota_1, see partitions.csv).
-fn log_running_slot() {
-    use esp_idf_svc::sys;
-    unsafe {
-        let p = sys::esp_ota_get_running_partition();
-        if p.is_null() {
-            log::warn!("running partition unknown");
-            return;
-        }
-        let label = std::ffi::CStr::from_ptr((*p).label.as_ptr()).to_string_lossy();
-        log::info!("running from app slot {label} at {:#x}", (*p).address);
-    }
 }

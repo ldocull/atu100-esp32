@@ -114,7 +114,52 @@ Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
 `?c=bypass&on=0|1`, `?c=auto&on=0|1`, `?c=set&ind=0-127&cap=0-127&sw=0|1`;
 `GET|POST|DELETE /api/pic/firmware` (stored firmware, see below);
 `GET /api/wifi`, `POST /api/wifi` (form fields `ssid`, `psk`),
-`POST /api/wifi/forget`.
+`POST /api/wifi/forget`; `GET|POST /api/esp/firmware` and
+`POST /api/esp/rollback` (the ESP32's own firmware, see below).
+
+### Updating the ESP32 over Wi-Fi
+
+After one USB flash of a version that has this, the ESP32's own firmware can
+be updated without the cable:
+
+1. Run `build-all.bat`. It makes `D:\atu-tgt\atu100-esp32.bin`. (The
+   `ESP32: Build` task alone doesn't make that file; the task
+   **ESP32: Build .bin for Wi-Fi update** does.)
+2. In ATU-100 Panel open **Module firmware**, check the build time shown for
+   the file, and press **Update module**. Or open the module's web page,
+   expand **Module firmware (ESP32)**, pick the file and press
+   **Update module**.
+3. The module restarts by itself. Leave it on for a minute.
+
+The new version goes into the app slot that isn't running, so the version
+that works stays in the module. The file is checked before it is used, and
+the new version then runs on trial: once it has been on Wi-Fi for 20 s it is
+kept. If it crashes or is switched off before that, or isn't on Wi-Fi within
+3 minutes, the module goes back to the version before it, and the app and
+the page say so. **Go back to previous** does the same by hand.
+
+Things to know:
+
+- **The first USB flash must include the bootloader**, because the bootloader
+  does the going back. `ESP32: Flash + monitor` does that: `esp32/espflash.toml`
+  names the bootloader from this build. It also clears `otadata`, so that the
+  version flashed over USB is the one that starts. Saved Wi-Fi and the stored
+  PIC firmware are kept.
+- If your router is off during the restart, a good version is given up too.
+  Just update again.
+- An update is refused while the PIC is being programmed or there is RF, and
+  the restart waits for RF to stop. The PIC isn't updated during the trial.
+- Older versions, which can't be updated over Wi-Fi, are refused; use USB to
+  go back to one.
+- Anyone on your network can update the module, as with the PIC firmware.
+
+From a PC without the app (the header is required; it stops other web sites
+from sending firmware through your browser):
+
+```powershell
+curl.exe -H "X-ATU-Update: 1" --data-binary "@D:/atu-tgt/atu100-esp32.bin" http://atu100/api/esp/firmware
+curl.exe http://atu100/api/esp/firmware
+```
 
 ### Programming the PIC from the ESP32
 
@@ -188,6 +233,7 @@ The exe is `pc\target\release\atu100-panel.exe`; it needs nothing else.
   **Connect**.
 - **Tabs:** Tuner (SWR, power, L/C, Tune / Bypass / Auto / Reset, manual
   L/C), PIC firmware (store for auto-update, program once, read chip ID),
+  Module firmware (update the ESP32 itself, go back to the previous version),
   Wi-Fi (join another network, forget), Bridge, Log.
 - **Settings** are kept in `%APPDATA%\ATU100-Panel\settings.json`.
 
@@ -228,10 +274,8 @@ downloadable update file, and a small applet (in the Windows app, or the
 module's web page) that updates the whole system, ESP32 and PIC, with no
 USB. End users never open the box.
 
-- ESP32: OTA through esp-idf's two app slots (`ota_0` / `ota_1` +
-  `otadata`). The new image is uploaded over HTTP, written to the idle
-  slot, checked, and booted; if it fails to come up and confirm itself,
-  the bootloader rolls back to the old one.
+- ESP32: done, see **Updating the ESP32 over Wi-Fi**. The update file would
+  carry its `.bin`.
 - PIC: already handled. The update file carries the PIC hex too, which goes
   into `pichex`, and the existing automatic update programs the tuner.
 - **Flash layout:** done. `esp32/partitions.csv` now has two 1.75 MB app

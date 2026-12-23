@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::api::{Client, Firmware, PicJob, Status, Wifi};
+use crate::api::{Client, EspFirmware, Firmware, PicJob, Status, Wifi};
 
 pub const POLL: Duration = Duration::from_millis(250);
 
@@ -21,6 +21,9 @@ pub struct Live {
     pub firmware: Option<Firmware>,
     pub wifi: Option<Wifi>,
     pub pic_job: Option<PicJob>,
+    /// The module's own firmware; an error if it is too old to say.
+    pub esp: Option<Result<EspFirmware, String>>,
+    pub esp_job: Option<EspJob>,
     /// Message while a search is running.
     pub searching: Option<String>,
     pub log: VecDeque<String>,
@@ -29,6 +32,16 @@ pub struct Live {
     /// Counts status updates, so bridge clients can tell when there is news.
     pub seq: u64,
     started: Option<Instant>,
+}
+
+/// An update of the module's own firmware, as shown on its tab.
+#[derive(Clone, Default)]
+pub struct EspJob {
+    pub msg: String,
+    /// 0..1 while the file is being sent
+    pub progress: Option<f32>,
+    /// None while it runs, then whether it worked
+    pub ok: Option<bool>,
 }
 
 pub type LiveRef = Arc<Mutex<Live>>;
@@ -74,6 +87,13 @@ pub fn spawn_poller(live: LiveRef, ctx: egui::Context) {
                 client = Some((host.clone(), Client::new(&host, Duration::from_millis(1500))));
                 n = 0;
             }
+            // The module serves one request at a time, so don't ask while it
+            // takes new firmware and restarts; esp_update.rs does the asking.
+            if live.lock().unwrap().esp_job.as_ref().is_some_and(|j| j.ok.is_none()) {
+                n = 0;
+                std::thread::sleep(POLL);
+                continue;
+            }
             let c = &client.as_ref().unwrap().1;
 
             let status = c.status();
@@ -86,6 +106,7 @@ pub fn spawn_poller(live: LiveRef, ctx: egui::Context) {
             let firmware = (n % 8 == 0 || busy_job).then(|| c.firmware());
             let job = (n % 8 == 0 || busy_job).then(|| c.pic_job());
             let wifi = (n % 20 == 0).then(|| c.wifi());
+            let esp = (n % 20 == 0 && status.is_ok()).then(|| c.esp_firmware());
 
             {
                 let mut l = live.lock().unwrap();
@@ -124,6 +145,9 @@ pub fn spawn_poller(live: LiveRef, ctx: egui::Context) {
                         l.log(format!("programmer: {} - {}", j.state, j.msg));
                     }
                     l.pic_job = Some(j);
+                }
+                if let Some(e) = esp {
+                    l.esp = Some(e);
                 }
                 if let Some(Ok(w)) = wifi {
                     l.wifi = Some(w);
