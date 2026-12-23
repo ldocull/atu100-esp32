@@ -39,7 +39,11 @@ const LATCH_WORDS: usize = 8;
 /// Implemented bits of CONFIG1 / CONFIG2 (unimplemented bits read back arbitrarily).
 const CONFIG_MASK: [u16; 2] = [0x3FFF, 0x3713];
 
-const HALF_US: u32 = 5; // ~100 kHz clock through the level shifters
+/// Half a clock period. High levels come only from the 10k pull-ups through
+/// the level shifters and the ribbon, so edges rise slowly: ~25 kHz clock.
+const HALF_US: u32 = 20;
+/// Extra reads of a word that fails to verify, to tell a bad read from a bad write.
+const REREADS: usize = 3;
 const T_PROG: Duration = Duration::from_millis(5); // TPINT 2.5 ms typical, 5 ms max
 const T_PROG_CFG: Duration = Duration::from_millis(6); // TPINT config / data 5 ms
 const T_ERASE: Duration = Duration::from_millis(10); // TERAB 5 ms
@@ -270,16 +274,28 @@ impl<'a> Icsp<'a> {
         // verify program memory
         progress("verifying flash", 60);
         self.command(cmd::RESET_ADDR);
+        let mut bad_reads = 0;
         for (addr, &want) in img.prog[..img.prog_end].iter().enumerate() {
             let got = self.read_word(cmd::READ_PROG);
             if got != want {
-                anyhow::bail!("verify failed at 0x{addr:04X}: wrote 0x{want:04X}, read 0x{got:04X}");
+                let again: Vec<u16> = (0..REREADS).map(|_| self.read_word(cmd::READ_PROG)).collect();
+                log::warn!("verify 0x{addr:04X}: want 0x{want:04X}, read 0x{got:04X}, then {again:04X?}");
+                if again.iter().any(|&w| w != want) {
+                    anyhow::bail!(
+                        "verify failed at 0x{addr:04X}: wrote 0x{want:04X}, read 0x{got:04X}, then {again:04X?} ({bad_reads} bad reads before)"
+                    );
+                }
+                bad_reads += 1; // a misread: the flash itself is right
             }
             self.command(cmd::INC_ADDR);
-            if addr % 512 == 511 {
+            if addr % 128 == 127 {
                 Self::yield_cpu();
                 progress("verifying flash", (60 + 30 * addr / img.prog_end) as u8);
             }
+        }
+
+        if bad_reads > 0 {
+            log::warn!("{bad_reads} words needed a second read: the ICSP lines are marginal");
         }
 
         if opt.write_eeprom {
