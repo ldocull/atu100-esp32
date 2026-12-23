@@ -32,12 +32,15 @@ mod cmd {
 
 pub const DEVID_PIC16F1938: u16 = 0x23A0;
 const DEVID_MASK: u16 = 0x3FE0;
-const ROW_WORDS: usize = 32;
+/// Words written per programming cycle. The PIC16F193x has only 8 write
+/// latches, picked by the 3 LSbs of the address; its 32-word row is the
+/// erase size. Loading more than 8 words overwrites the earlier ones.
+const LATCH_WORDS: usize = 8;
 /// Implemented bits of CONFIG1 / CONFIG2 (unimplemented bits read back arbitrarily).
 const CONFIG_MASK: [u16; 2] = [0x3FFF, 0x3713];
 
 const HALF_US: u32 = 5; // ~100 kHz clock through the level shifters
-const T_PROG: Duration = Duration::from_millis(3); // TPINT program memory 2.5 ms
+const T_PROG: Duration = Duration::from_millis(5); // TPINT 2.5 ms typical, 5 ms max
 const T_PROG_CFG: Duration = Duration::from_millis(6); // TPINT config / data 5 ms
 const T_ERASE: Duration = Duration::from_millis(10); // TERAB 5 ms
 
@@ -219,50 +222,31 @@ impl<'a> Icsp<'a> {
             sleep(T_ERASE);
         }
 
-        // program memory, row by row; erased rows are skipped
-        let end = img.prog_end.div_ceil(ROW_WORDS) * ROW_WORDS;
+        // kept for the error message if the user IDs don't verify below
+        let erased_ids = self.read_user_ids();
+
+        // program memory, one latch block at a time; blank blocks are skipped
+        progress("writing flash", 5);
+        let end = img.prog_end.div_ceil(LATCH_WORDS) * LATCH_WORDS;
         self.command(cmd::RESET_ADDR);
-        for row in (0..end).step_by(ROW_WORDS) {
-            let words = &img.prog[row..row + ROW_WORDS];
+        for block in (0..end).step_by(LATCH_WORDS) {
+            let words = &img.prog[block..block + LATCH_WORDS];
             if words.iter().all(|&w| w == BLANK) {
-                self.inc(ROW_WORDS);
+                self.inc(LATCH_WORDS);
                 continue;
             }
             for (i, &w) in words.iter().enumerate() {
                 self.command(cmd::LOAD_PROG);
                 self.write_payload(w);
-                if i == ROW_WORDS - 1 {
+                if i == LATCH_WORDS - 1 {
                     self.command(cmd::BEGIN_INT);
                     sleep(T_PROG);
                 }
                 self.command(cmd::INC_ADDR);
             }
-            if (row / ROW_WORDS) % 16 == 15 {
+            if (block / LATCH_WORDS) % 16 == 15 {
                 Self::yield_cpu();
-                progress("writing flash", (5 + 45 * row / end) as u8);
-            }
-        }
-
-        // user IDs (one word at a time in config space)
-        if img.user_id.iter().any(|u| u.is_some()) {
-            progress("writing user IDs", 50);
-            self.goto_config();
-            for uid in img.user_id {
-                if let Some(w) = uid {
-                    self.command(cmd::LOAD_PROG);
-                    self.write_payload(w);
-                    self.command(cmd::BEGIN_INT);
-                    sleep(T_PROG_CFG);
-                }
-                self.command(cmd::INC_ADDR);
-            }
-            let got = self.read_user_ids();
-            for (i, want) in img.user_id.iter().enumerate() {
-                if let Some(want) = *want {
-                    if got[i] != want {
-                        anyhow::bail!("user ID {i} verify failed: wrote 0x{want:04X}, read 0x{:04X}", got[i]);
-                    }
-                }
+                progress("writing flash", (5 + 45 * block / end) as u8);
             }
         }
 
@@ -312,6 +296,31 @@ impl<'a> Icsp<'a> {
             }
         }
 
+        // User IDs, one word at a time in config space. They only hold the
+        // firmware fingerprint, so a mismatch is reported at the end instead
+        // of leaving a good image without its config words.
+        let mut id_error = None;
+        if img.user_id.iter().any(|u| u.is_some()) {
+            progress("writing user IDs", 93);
+            self.goto_config();
+            for uid in img.user_id {
+                if let Some(w) = uid {
+                    self.command(cmd::LOAD_PROG);
+                    self.write_payload(w);
+                    self.command(cmd::BEGIN_INT);
+                    sleep(T_PROG_CFG);
+                }
+                self.command(cmd::INC_ADDR);
+            }
+            let got = self.read_user_ids();
+            if img.user_id.iter().zip(got).any(|(want, got)| want.is_some_and(|w| w != got)) {
+                id_error = Some(format!(
+                    "wrote {:04X?}, read {got:04X?}, after erase {erased_ids:04X?}",
+                    img.user_id.map(|u| u.unwrap_or(BLANK))
+                ));
+            }
+        }
+
         // config words last: a bad config can lock us out of the rest
         progress("writing config", 95);
         self.goto_config();
@@ -329,6 +338,9 @@ impl<'a> Icsp<'a> {
             if (got[i] ^ want) & CONFIG_MASK[i] != 0 {
                 anyhow::bail!("CONFIG{} verify failed: wrote 0x{want:04X}, read 0x{:04X}", i + 1, got[i]);
             }
+        }
+        if let Some(e) = id_error {
+            anyhow::bail!("firmware and config verified, but the user IDs did not: {e}");
         }
         progress("done", 100);
         Ok(())

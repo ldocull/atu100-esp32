@@ -121,7 +121,8 @@ Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
 Open the web page, expand **PIC firmware**, pick `pic/build/ATU100-ESP32.hex`
 and press **Program PIC**. The ESP32 stops the I2C link, puts ~8.5 V on MCLR,
 and checks the device ID; it refuses anything that isn't a PIC16F1938. It
-then erases and writes flash, verifies it, and writes the config words last.
+then erases and writes flash (8 words at a time), verifies it, and writes the user
+IDs and config words last.
 It keeps the EEPROM (your settings) unless **Also write EEPROM** is ticked.
 Then it resets the PIC, which boots the new firmware. It needs the 12 V
 supply. **Read chip ID** checks the wiring without changing anything.
