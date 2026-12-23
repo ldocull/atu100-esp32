@@ -10,16 +10,21 @@
 //!   programmed into the PIC automatically whenever the PIC's firmware
 //!   fingerprint differs (and no RF is present).
 //! - The ESP32's own firmware is updated over Wi-Fi too (ota.rs).
+//! - Good tunes are remembered by band and frequency, and set again before
+//!   transmitting (memory.rs).
 //! - Wi-Fi with a setup access point; the IP address is shown on the
 //!   tuner's display. Web page at http://<ip>/.
 
 mod hex;
 mod icsp;
 mod link;
+mod memory;
+mod memory_io;
 mod oled;
 mod oled_core;
 mod ota;
 mod store;
+mod tune_memory;
 mod web;
 mod wifi;
 
@@ -77,6 +82,8 @@ pub struct Shared {
     pub disp_type: u8,
     /// new ESP32 firmware is arriving or waiting for the restart: leave the PIC alone
     pub esp_update: bool,
+    /// saved tunes, and the band or frequency the radio is on
+    pub mem: memory::Memory,
 }
 
 pub enum PicJob {
@@ -177,6 +184,7 @@ fn main() -> Result<()> {
         Err(e) => warn!("stored PIC firmware: {e}"),
     }
 
+    let boot = Instant::now();
     let shared: SharedRef = Arc::new(Mutex::new(Shared {
         status: None,
         last_rx: None,
@@ -188,6 +196,7 @@ fn main() -> Result<()> {
         quiet_since: None,
         disp_type: 2,
         esp_update: false,
+        mem: memory_io::load(&nvs),
     }));
     ota::set_shared(shared.clone());
 
@@ -206,7 +215,7 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("pic-link".into())
             .stack_size(12 * 1024)
-            .spawn(move || link_task(bus, shared))?;
+            .spawn(move || link_task(bus, shared, boot))?;
     }
 
     // ---- Wi-Fi
@@ -220,7 +229,7 @@ fn main() -> Result<()> {
     }
 
     // ---- Web server (must stay alive)
-    let _server = web::start(shared.clone(), nvs.clone())?;
+    let _server = web::start(shared.clone(), nvs.clone(), boot)?;
 
     // ---- Keep Wi-Fi up, and keep the display informed
     let mut last_try = Instant::now();
@@ -228,6 +237,7 @@ fn main() -> Result<()> {
     let mut healthy_since: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        memory_io::flush(&shared, &nvs);
         if ota::on_trial() {
             // Keep new firmware once it can be reached the way it is set up
             // to be. The setup access point standing in for a network that
@@ -289,8 +299,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn link_task(mut bus: Bus, shared: SharedRef) {
-    let boot = Instant::now();
+fn link_task(mut bus: Bus, shared: SharedRef, boot: Instant) {
     loop {
         if let Err(e) = run_i2c(&mut bus, &shared, boot) {
             warn!("I2C slave error: {e}");
@@ -344,7 +353,7 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
         }
         let Some(st) = link::take_latest_status(&mut buf) else { continue };
 
-        let frame = {
+        {
             let mut s = shared.lock().unwrap();
             if !s.online() {
                 s.link_up = true; // PIC (re)started talking
@@ -360,8 +369,9 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
             s.outbox.on_status(&st);
             s.status = Some(st);
             s.last_rx = Some(Instant::now());
-            s.outbox.frame()
-        };
+        }
+        memory_io::on_status(shared, &st, boot.elapsed());
+        let frame = shared.lock().unwrap().outbox.frame();
 
         // Replace whatever is waiting in the TX FIFO with the current
         // command frame; the PIC reads it on its next pass.

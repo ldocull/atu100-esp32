@@ -11,7 +11,7 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use crate::hex::{self, Image};
 use crate::icsp::Options;
 use crate::link::{flags, Command};
-use crate::{ota, store, wifi, PicJob, SharedRef};
+use crate::{memory_io, ota, store, wifi, PicJob, SharedRef};
 
 /// Largest hex upload accepted (a full PIC16F1938 image is about 90 kB).
 const MAX_HEX: usize = 160 * 1024;
@@ -25,14 +25,14 @@ fn reply(req: Req, code: u16, ctype: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
-fn reply_json(req: Req, code: u16, body: &str) -> Result<()> {
+pub fn reply_json(req: Req, code: u16, body: &str) -> Result<()> {
     reply(req, code, "application/json", body)
 }
 
-pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpServer<'static>> {
+pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition, boot: std::time::Instant) -> Result<EspHttpServer<'static>> {
     let mut server = EspHttpServer::new(&Configuration {
         stack_size: 10240,
-        max_uri_handlers: 20,
+        max_uri_handlers: 24,
         ..Default::default()
     })?;
 
@@ -54,7 +54,12 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpSe
                     reply_json(req, 409, &error_json("the tuner is not talking to the module"))
                 }
                 Some(cmd) => {
-                    shared.lock().unwrap().outbox.push(cmd);
+                    let mut s = shared.lock().unwrap();
+                    if cmd == Command::Tune {
+                        s.mem.arm(); // remember the result
+                    }
+                    s.outbox.push(cmd);
+                    drop(s);
                     log::info!("queued {cmd:?}");
                     reply_json(req, 200, "{\"ok\":true}")
                 }
@@ -62,6 +67,10 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition) -> Result<EspHttpSe
             }
         })?;
     }
+
+    // ---- Band, frequency and saved tunes
+
+    memory_io::register(&mut server, &shared, boot)?;
 
     // ---- PIC programmer
 
@@ -425,11 +434,11 @@ fn firmware_json(shared: &SharedRef) -> String {
     )
 }
 
-fn error_json(msg: &str) -> String {
+pub fn error_json(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg))
 }
 
-fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {
             '"' => vec!['\\', '"'],
@@ -440,7 +449,7 @@ fn json_escape(s: &str) -> String {
         .collect()
 }
 
-fn query_param<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
+pub fn query_param<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
     let q = uri.split_once('?')?.1;
     q.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -501,13 +510,13 @@ fn status_json(shared: &SharedRef) -> String {
     let online = s.online();
     let pending = s.outbox.pending().map(|c| format!("\"{c:?}\"")).unwrap_or_else(|| "null".into());
     match s.status {
-        None => format!("{{\"online\":false,\"pending\":{pending},\"disp_type\":{}}}", s.disp_type),
+        None => format!("{{\"online\":false,\"pending\":{pending},\"disp_type\":{},{}}}", s.disp_type, memory_io::status_fields(&s)),
         Some(st) => format!(
             concat!(
                 "{{\"online\":{},\"pending\":{},\"power_w\":{:.1},\"swr\":{:.2},",
                 "\"l_uh\":{:.2},\"c_pf\":{},\"ind\":{},\"cap\":{},\"sw\":{},",
                 "\"auto\":{},\"bypass\":{},\"tuning\":{},\"overload\":{},",
-                "\"test\":{},\"display\":{},\"disp_type\":{},\"pic_fp\":{}}}"
+                "\"test\":{},\"display\":{},\"disp_type\":{},\"pic_fp\":{},{}}}"
             ),
             online,
             pending,
@@ -526,6 +535,7 @@ fn status_json(shared: &SharedRef) -> String {
             st.has(flags::DISPLAY_ON),
             s.disp_type,
             fp_json(s.pic_fp()),
+            memory_io::status_fields(&s),
         ),
     }
 }
@@ -547,6 +557,7 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  #st{font-size:.85rem;color:#aaa} .bad{color:#f66!important}
  details{margin-top:1rem} summary{cursor:pointer} .mono{font-family:monospace;font-size:.85rem}
  input[type=range]{width:100%} input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:.5rem;font-size:1rem}
+ .bands{display:grid;grid-template-columns:repeat(4,1fr);gap:.4rem} .bands button{padding:.6rem 0;background:#444} .bands button.saved{background:#364} .bands button.on{background:#2a5}
  h3{font-size:1rem;margin:1rem 0 .3rem} .note{font-size:.85rem;color:#aaa}
 </style></head><body>
 <h1>ATU-100 <span id="st">connecting…</span></h1>
@@ -564,6 +575,17 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  <button id="byp" onclick="cmd('bypass','&on='+(S.bypass?0:1))">Bypass</button>
  <button id="aut" onclick="cmd('auto','&on='+(S.auto?0:1))">Auto</button>
 </div>
+<h3>Band</h3>
+<div class="bands" id="bands"></div>
+<p class="note" id="bnote">Pick the band the radio is on. The last good match there is set again before you transmit, and new ones are saved.</p>
+<details id="memd"><summary>Saved settings</summary>
+ <p class="mono" id="mems" style="white-space:pre-line">–</p>
+ <div class="row">
+  <button onclick="mem('POST')">Save L/C now</button>
+  <button class="off" id="mfb" onclick="memforget(S.band)">Forget band</button>
+  <button class="off" onclick="memforget('all')">Forget all</button>
+ </div>
+</details>
 <details><summary>Manual L / C</summary>
  <p>L relays <output id="iv">0</output><input type="range" id="ind" min="0" max="127"></p>
  <p>C relays <output id="cv">0</output><input type="range" id="cap" min="0" max="127"></p>
@@ -611,10 +633,27 @@ let S={};
 const $=id=>document.getElementById(id);
 ind.oninput=()=>iv.value=ind.value; cap.oninput=()=>cv.value=cap.value;
 async function cmd(c,extra=''){await fetch('/api/cmd?c='+c+extra,{method:'POST'});poll();}
+for(const b of ['160m','80m','60m','40m','30m','20m','17m','15m','12m','10m','6m']){
+ const e=document.createElement('button'); e.textContent=b; e.id='b'+b;
+ e.onclick=async()=>{await fetch('/api/freq?band='+b,{method:'POST'});poll();}; $('bands').append(e);
+}
+function bandshow(){
+ for(const e of $('bands').children)e.className=e.textContent==S.band?'on':S.saved_bands.includes(e.textContent)?'saved':'';
+ if(S.band_note)$('bnote').textContent=(S.freq?(S.freq/1e6).toFixed(3)+' MHz, ':'')+S.band_note;
+ $('mfb').disabled=!S.band; $('mfb').textContent=S.band?'Forget '+S.band:'Forget band';
+}
+async function mem(method,q=''){
+ const j=await (await fetch('/api/memory'+q,{method})).json(); if(!j.ok){alert(j.error);return;}
+ $('mems').textContent=j.points.map(p=>p.band+(p.freq?' '+(p.freq/1e6).toFixed(3)+' MHz':'')+': L relays '+p.ind+', C relays '+p.cap+
+  (p.sw?' at output':' at input')+(p.swr?', SWR '+p.swr.toFixed(2):'')).join('\n')||'nothing saved yet';
+ if(method!='GET')poll();
+}
+function memforget(b){if(confirm('Forget what is saved for '+(b=='all'?'all bands':b)+'?'))mem('DELETE','?band='+b);}
+$('memd').ontoggle=()=>{if($('memd').open)mem('GET');};
 async function poll(){
  try{
   S=await (await fetch('/api/status')).json();
-  const st=$('st');
+  const st=$('st'); bandshow();
   if(!S.online){st.textContent='tuner offline';st.className='bad';return;}
   st.className='';
   st.textContent=S.tuning?'tuning…':S.test?'test mode':S.overload?'OVERLOAD':(S.pending?'sending '+S.pending:'online');

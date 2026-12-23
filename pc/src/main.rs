@@ -10,6 +10,7 @@ mod api;
 mod bridge;
 mod discover;
 mod esp_update;
+mod follow;
 mod live;
 mod settings;
 
@@ -51,6 +52,9 @@ struct App {
     // Wi-Fi tab
     new_ssid: String,
     new_psk: String,
+    // Band buttons
+    follow: follow::Follow,
+    show_points: bool,
     // Bridge tab
     port_edit: String,
 }
@@ -73,7 +77,11 @@ impl App {
         live::spawn_poller(live.clone(), cc.egui_ctx.clone());
         let bridge = bridge::Bridge::new();
         bridge.apply(&live, settings.bridge_enabled, settings.bridge_port, settings.bridge_lan);
+        let follow = follow::Follow::default();
+        follow.apply(&live, settings.follow, &settings.rigctld);
         let mut app = App {
+            follow,
+            show_points: false,
             host_edit: settings.host.clone(),
             port_edit: settings.bridge_port.to_string(),
             hex_path: default_hex(),
@@ -286,7 +294,10 @@ impl App {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        self.band_group(ui, connected, has, &st);
+
+        ui.add_space(6.0);
         // Commands wait in the module until the tuner talks, so only offer
         // them while it does.
         ui.add_enabled_ui(connected && st.online, |ui| {
@@ -333,6 +344,113 @@ impl App {
                     }
                 });
             });
+        });
+    }
+
+    /// Band buttons, following the radio, and the saved settings.
+    fn band_group(&mut self, ui: &mut egui::Ui, connected: bool, has: bool, st: &api::Status) {
+        let radio = self.live.lock().unwrap().radio.clone();
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Band").strong());
+                let c = ui
+                    .checkbox(&mut self.settings.follow, "Follow the radio")
+                    .on_hover_text("Reads the frequency from Hamlib rigctld, which GPA100 Server runs, so the bands need no clicking.");
+                ui.label("rigctld");
+                let r = ui.add_enabled(
+                    !self.settings.follow,
+                    egui::TextEdit::singleline(&mut self.settings.rigctld).desired_width(120.0),
+                );
+                if c.changed() || r.lost_focus() {
+                    self.save_settings();
+                }
+                if c.changed() {
+                    self.follow.apply(&self.live, self.settings.follow, self.settings.rigctld.trim());
+                }
+                match &radio {
+                    Some(Ok(hz)) => {
+                        ui.colored_label(GOOD, format!("{:.3} MHz", *hz as f64 / 1e6));
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(WARN, e);
+                    }
+                    None => {}
+                }
+            });
+            let known = st.band_note.is_some();
+            ui.add_enabled_ui(connected && known && !self.settings.follow, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for b in api::BANDS {
+                        let on = st.band.as_deref() == Some(b);
+                        let saved = st.saved_bands.iter().any(|s| s == b);
+                        let text = RichText::new(format!(" {b} ")).size(15.0);
+                        let text = if saved { text.color(if on { Color32::WHITE } else { GOOD }) } else { text };
+                        let tip = if saved { "Set the L/C saved for this band" } else { "Nothing saved yet: the next good match is" };
+                        if ui.add(egui::Button::new(text).selected(on)).on_hover_text(tip).clicked() {
+                            self.run("band", move |c| c.report(&format!("band={b}")));
+                        }
+                    }
+                });
+            });
+            if connected && !known {
+                ui.colored_label(WARN, "The module's firmware is too old for band memory: update it on the Module firmware tab.");
+            } else {
+                let note = st.band_note.as_deref().filter(|n| !n.is_empty() && connected);
+                ui.label(note.unwrap_or("Pick the radio's band. The last good match there is set before you transmit, and new ones are saved."));
+            }
+            ui.add_enabled_ui(connected && known, |ui| self.points_list(ui, has, st));
+        });
+    }
+
+    fn points_list(&mut self, ui: &mut egui::Ui, has: bool, st: &api::Status) {
+        ui.horizontal(|ui| {
+            let t = if self.show_points { "Hide saved settings" } else { "Saved settings…" };
+            if ui.button(t).clicked() {
+                self.show_points = !self.show_points;
+                if self.show_points {
+                    self.points("saved settings", |c| c.memory());
+                }
+            }
+            if ui
+                .add_enabled(has && st.band.is_some(), egui::Button::new("Save L/C now"))
+                .on_hover_text("Save the present L/C for this band or frequency. Good matches are saved by themselves while you transmit.")
+                .clicked()
+            {
+                self.points("save", |c| c.save_point());
+            }
+            if let Some(b) = st.band.clone().filter(|b| st.saved_bands.contains(b)) {
+                if ui.button(format!("Forget {b}")).clicked() {
+                    self.points("forget", move |c| c.forget_points(&b));
+                }
+            }
+        });
+        if !self.show_points {
+            return;
+        }
+        let points = self.live.lock().unwrap().points.clone();
+        if points.is_empty() {
+            ui.label("Nothing saved yet.");
+        }
+        egui::Grid::new("points").num_columns(5).spacing([16.0, 2.0]).show(ui, |ui| {
+            for p in points {
+                ui.label(&p.band);
+                ui.label(if p.freq == 0 { "whole band".into() } else { format!("{:.3} MHz", p.freq as f64 / 1e6) });
+                ui.label(format!("ind {} cap {}", p.ind, p.cap));
+                ui.label(if p.sw == 1 { "C at output" } else { "C at input" });
+                ui.label(if p.swr > 0.0 { format!("SWR {:.2}", p.swr) } else { "-".into() });
+                ui.end_row();
+            }
+        });
+    }
+
+    /// A request that answers with the saved settings: keep them for the list.
+    fn points(&self, what: &'static str, f: impl FnOnce(&api::Client) -> api::Result<Vec<api::Point>> + Send + 'static) {
+        let live = self.live.clone();
+        self.run(what, move |c| {
+            let p = f(c)?;
+            let n = p.len();
+            live.lock().unwrap().points = p;
+            Ok(format!("{n} saved"))
         });
     }
 
@@ -687,12 +805,13 @@ impl App {
         ui.label(RichText::new("Commands (one per line, replies are one line)").strong());
         ui.label(
             RichText::new(
-                "STATUS                 -> STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0\n\
+                "STATUS                 -> STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0 freq=14074000 band=20m\n\
                  WATCH ON | WATCH OFF   -> OK, then a STATUS line whenever it changes\n\
                  TUNE                   -> OK\n\
                  BYPASS ON | OFF        -> OK\n\
                  AUTO ON | OFF          -> OK\n\
                  SET <ind> <cap> <sw>   -> OK   (0-127, 0-127, 0/1)\n\
+                 FREQ <hz> | BAND <20m> -> OK band=20m   recalls the saved L/C\n\
                  RESET | WAKE           -> OK\n\
                  HELP | QUIT\n\
                  Errors: ERR <message>",
@@ -755,7 +874,9 @@ impl eframe::App for App {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             self.tabs(ui);
             match self.tab {
-                Tab::Tuner => self.tuner_tab(ui),
+                Tab::Tuner => {
+                    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| self.tuner_tab(ui));
+                }
                 Tab::Firmware => self.firmware_tab(ui),
                 Tab::Module => self.module_tab(ui),
                 Tab::Wifi => self.wifi_tab(ui),

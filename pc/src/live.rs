@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::api::{Client, EspFirmware, Firmware, PicJob, Status, Wifi};
+use crate::api::{Client, EspFirmware, Firmware, PicJob, Point, Status, Wifi};
 
 pub const POLL: Duration = Duration::from_millis(250);
 
@@ -24,6 +24,10 @@ pub struct Live {
     /// The module's own firmware; an error if it is too old to say.
     pub esp: Option<Result<EspFirmware, String>>,
     pub esp_job: Option<EspJob>,
+    /// The radio's frequency from rigctld, or why there is none. None: not following.
+    pub radio: Option<Result<u64, String>>,
+    /// Saved settings, read when the list is open.
+    pub points: Vec<Point>,
     /// Message while a search is running.
     pub searching: Option<String>,
     pub log: VecDeque<String>,

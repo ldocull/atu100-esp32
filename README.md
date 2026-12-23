@@ -115,7 +115,44 @@ Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
 `GET|POST|DELETE /api/pic/firmware` (stored firmware, see below);
 `GET /api/wifi`, `POST /api/wifi` (form fields `ssid`, `psk`),
 `POST /api/wifi/forget`; `GET|POST /api/esp/firmware` and
-`POST /api/esp/rollback` (the ESP32's own firmware, see below).
+`POST /api/esp/rollback` (the ESP32's own firmware, see below);
+`POST /api/freq` and `/api/memory` (next section).
+
+### Band memory
+
+The tuner can't measure frequency, so it has to be told where the radio is.
+Then it sets the last good L/C for that spot before you transmit, instead of
+tuning from wherever the relays were. There are three ways to tell it:
+
+- **Band buttons** on the Tuner tab of the Windows app, or on the module's web
+  page. Press one after changing band on the radio.
+- **Follow the radio** in the Windows app: it reads the frequency from Hamlib
+  `rigctld`, port 4532. GPA100 Server runs one, so with that open just tick
+  the box; the server needs no change.
+- **Another program**: `FREQ <hz>` on the TCP bridge, or
+  `POST /api/freq?hz=<hz>` to the module. Send it on every change and repeat it
+  every few seconds.
+
+How it behaves:
+
+- Relays only switch when the tuner reports no RF. The tuner takes about half
+  a second to act, so give it a second or two after changing band before keying.
+- A match is saved once SWR has been steady at 2.0 or better for about 1.5 s
+  of transmitting, however it was found (Auto, TUNE, or by hand).
+- After a band button or TUNE, one transmission is saved. Later ones aren't,
+  so a radio moved to another band without telling the tuner doesn't spoil
+  what is saved. While a program repeats the frequency, saving stays on.
+- With a frequency, settings are kept per 3 kHz, up to 24 per band, and the
+  ones in between are estimated ([how](docs/tuning-memory.md)). With a button
+  there is one per band.
+- Nothing saved for a band: the relays are left alone.
+- With a different antenna, **Forget** the band, or just tune again.
+
+Web API: `POST /api/freq?hz=<hz>` or `?band=20m`; `GET /api/memory` lists what
+is saved, `POST /api/memory` saves the present L/C, `DELETE
+/api/memory?band=20m|all` forgets. `/api/status` adds `freq`, `band`,
+`band_note` and `saved_bands`. The memory is in NVS, so firmware updates over
+Wi-Fi or USB keep it; `--erase-parts nvs` clears it.
 
 ### Updating the ESP32 over Wi-Fi
 
@@ -245,12 +282,14 @@ computers" are on the Bridge tab) and send one command per line:
 
 | Command | Reply |
 |---|---|
-| `STATUS` | `STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0` (or `module=1 tuner=0`, `module=0 tuner=0`) |
+| `STATUS` | `STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0 freq=14074000 band=20m` (or `module=1 tuner=0`, `module=0 tuner=0`) |
 | `WATCH ON` / `WATCH OFF` | `OK`, then a `STATUS` line whenever it changes |
 | `TUNE` | `OK` |
 | `BYPASS ON` / `BYPASS OFF`, `AUTO ON` / `AUTO OFF` | `OK` |
 | `SET <ind> <cap> <sw>` | `OK` (0-127, 0-127, 0/1) |
 | `RESET`, `WAKE` | `OK` |
+| `FREQ <hz>`, `BAND <name>` | `OK band=20m`; recalls the saved L/C (see [Band memory](#band-memory)) |
+| `FREQ`, `BAND` | `FREQ 14074000 band=20m` or `FREQ none`; `BAND 20m` or `BAND none` |
 | `HELP`, `QUIT` | command list, `BYE` |
 
 Errors are `ERR <message>`.
@@ -259,12 +298,9 @@ Errors are `ERR <message>`.
 
 This app is meant to grow into the
 [gpa100_server](https://github.com/ldocull/gpa100_server) role (same Rust /
-eframe stack): read the rig's frequency through Hamlib `rigctld`, drive the
-GPA100 amplifier's band over Bluetooth, and preset the tuner's L/C for the
-new frequency while the radio is in receive, so the match is already there
-when PTT keys the amp. The tuner itself has no frequency input, so that
-needs a table of frequency → L/C learned from successful tunes, applied
-with `SET` only while PTT is off (never switch relays under RF).
+eframe stack). Reading the rig's frequency through Hamlib `rigctld` and
+presetting the tuner from it are done (see [Band memory](#band-memory)).
+Driving the GPA100 amplifier's band over Bluetooth is still to do.
 
 
 ### Planned: whole-system updates over Wi-Fi

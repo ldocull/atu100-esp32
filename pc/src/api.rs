@@ -26,6 +26,13 @@ pub struct Status {
     pub display: Option<bool>,
     pub disp_type: Option<u8>,
     pub pic_fp: Option<String>,
+    /// Hz; 0 when only the band is known
+    pub freq: Option<u32>,
+    pub band: Option<String>,
+    /// what the module's tuning memory did last; absent in older firmware
+    pub band_note: Option<String>,
+    #[serde(default)]
+    pub saved_bands: Vec<String>,
 }
 
 impl Status {
@@ -33,6 +40,27 @@ impl Status {
     pub fn has_tuner_data(&self) -> bool {
         self.swr.is_some()
     }
+}
+
+/// The bands the module knows (esp32/src/tune_memory.rs).
+pub const BANDS: [&str; 11] = ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"];
+
+/// One saved setting, from GET /api/memory.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Point {
+    pub band: String,
+    /// Hz; 0 when saved for the band
+    pub freq: u32,
+    pub ind: u8,
+    pub cap: u8,
+    pub sw: u8,
+    /// 0 when not measured
+    pub swr: f32,
+}
+
+#[derive(Deserialize)]
+struct Memory {
+    points: Vec<Point>,
 }
 
 /// GET /api/pic/firmware
@@ -260,6 +288,36 @@ impl Client {
         Self::finish(self.agent.post(url).send_empty()).map(|_| ())
     }
 
+    /// Tell the module where the radio is: `hz=14074000` or `band=20m`.
+    /// Returns the band, or "none" outside the bands.
+    pub fn report(&self, what: &str) -> Result<String> {
+        let url = format!("{}/api/freq?{what}", self.base);
+        let text = Self::finish(self.agent.post(url).send_empty()).map_err(too_old)?;
+        let s: ReportReply = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        Ok(s.band.unwrap_or_else(|| "none".into()))
+    }
+
+    /// Everything the tuning memory holds.
+    pub fn memory(&self) -> Result<Vec<Point>> {
+        self.get_json::<Memory>("/api/memory").map(|m| m.points)
+    }
+
+    /// Save the present L/C for the present band or frequency.
+    pub fn save_point(&self) -> Result<Vec<Point>> {
+        let url = format!("{}/api/memory", self.base);
+        Self::points(Self::finish(self.agent.post(url).send_empty())?)
+    }
+
+    /// Forget one band, or "all".
+    pub fn forget_points(&self, band: &str) -> Result<Vec<Point>> {
+        let url = format!("{}/api/memory?band={band}", self.base);
+        Self::points(Self::finish(self.agent.delete(url).call())?)
+    }
+
+    fn points(text: String) -> Result<Vec<Point>> {
+        serde_json::from_str::<Memory>(&text).map(|m| m.points).map_err(|e| e.to_string())
+    }
+
     /// Keep a .hex file in the module for automatic update.
     pub fn store_firmware(&self, hex: &[u8]) -> Result<Firmware> {
         let url = format!("{}/api/pic/firmware", self.base);
@@ -295,6 +353,19 @@ impl Client {
     pub fn forget_wifi(&self) -> Result<()> {
         let url = format!("{}/api/wifi/forget", self.base);
         Self::finish(self.agent.post(url).send_empty()).map(|_| ())
+    }
+}
+
+#[derive(Deserialize)]
+struct ReportReply {
+    band: Option<String>,
+}
+
+fn too_old(e: String) -> String {
+    if e == "HTTP 404" || e == "HTTP 405" {
+        "the module's firmware is too old for this: update it first".into()
+    } else {
+        e
     }
 }
 
