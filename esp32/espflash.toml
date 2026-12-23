@@ -3,7 +3,8 @@
 partition_table = "partitions.csv"
 # The bootloader from this build, not espflash's own: falling back to the
 # previous firmware after a failed Wi-Fi update needs it (sdkconfig.defaults).
-bootloader = "D:/atu-tgt/xtensa-esp32-espidf/release/bootloader.bin"
+# build.rs puts it there.
+bootloader = ".embuild/bootloader.bin"
 
 [flash]
 size = "4MB"
