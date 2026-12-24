@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::api::{Client, EspFirmware, Firmware, PicJob, Point, Status, Wifi};
+use crate::api::{self, Client, Cmd, EspFirmware, Firmware, PicJob, Point, Status, Wifi};
+use crate::ble;
 
 pub const POLL: Duration = Duration::from_millis(250);
 
@@ -14,6 +15,12 @@ pub const POLL: Duration = Duration::from_millis(250);
 pub struct Live {
     /// Address being polled. Empty: not connected.
     pub host: String,
+    /// Connected (or connecting) over Bluetooth instead of Wi-Fi: no polling.
+    pub via_ble: bool,
+    /// The open Bluetooth link.
+    pub ble: Option<ble::Tx>,
+    /// Name of the tuner the Bluetooth link found.
+    pub ble_name: String,
     /// The module answered the last poll.
     pub connected: bool,
     pub error: Option<String>,
@@ -64,13 +71,59 @@ impl Live {
         }
     }
 
+    /// The web API, over Wi-Fi only.
     pub fn client(&self) -> Option<Client> {
-        (!self.host.is_empty()).then(|| Client::new(&self.host, Duration::from_millis(1500)))
+        (!self.via_ble && !self.host.is_empty()).then(|| Client::new(&self.host, Duration::from_millis(1500)))
+    }
+
+    /// Whichever link is in use, for operating the tuner.
+    pub fn link(&self) -> Option<Link> {
+        if self.via_ble {
+            self.ble.clone().map(Link::Ble)
+        } else {
+            self.client().map(Link::Wifi)
+        }
     }
 
     /// The tuner (PIC) is talking to the module right now.
     pub fn tuner_online(&self) -> bool {
         self.connected && self.status.as_ref().is_some_and(|s| s.online)
+    }
+}
+
+/// Operating the tuner over Wi-Fi (web API) or Bluetooth (text lines).
+#[derive(Clone)]
+pub enum Link {
+    Wifi(Client),
+    Ble(ble::Tx),
+}
+
+impl Link {
+    pub fn send(&self, cmd: Cmd) -> api::Result<()> {
+        match self {
+            Link::Wifi(c) => c.send(cmd),
+            Link::Ble(t) => t.line(cmd.line()),
+        }
+    }
+
+    /// Where the radio is: `hz=14074000` or `band=20m`, as for
+    /// `Client::report`. Returns the band, or "none".
+    pub fn report(&self, what: &str) -> api::Result<String> {
+        match self {
+            Link::Wifi(c) => c.report(what),
+            Link::Ble(t) => match what.split_once('=') {
+                Some(("hz", hz)) => {
+                    let hz: u32 = hz.parse().map_err(|_| format!("bad frequency {hz}"))?;
+                    t.line(format!("FREQ {hz}"))?;
+                    Ok(api::band_of(hz).to_string())
+                }
+                Some(("band", b)) => {
+                    t.line(format!("BAND {b}"))?;
+                    Ok(b.to_string())
+                }
+                _ => Err(format!("cannot report {what}")),
+            },
+        }
     }
 }
 
@@ -81,8 +134,12 @@ pub fn spawn_poller(live: LiveRef, ctx: egui::Context) {
         let mut client: Option<(String, Client)> = None;
         loop {
             n += 1;
-            let host = live.lock().unwrap().host.clone();
-            if host.is_empty() {
+            let (host, via_ble) = {
+                let l = live.lock().unwrap();
+                (l.host.clone(), l.via_ble)
+            };
+            // Over Bluetooth the module sends its status itself (ble.rs).
+            if host.is_empty() || via_ble {
                 client = None;
                 std::thread::sleep(POLL);
                 continue;
@@ -114,7 +171,7 @@ pub fn spawn_poller(live: LiveRef, ctx: egui::Context) {
 
             {
                 let mut l = live.lock().unwrap();
-                if l.host != host {
+                if l.host != host || l.via_ble {
                     continue; // changed while we were asking
                 }
                 match status {

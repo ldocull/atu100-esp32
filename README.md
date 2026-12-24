@@ -318,6 +318,16 @@ The exe is `pc\target\release\atu100-panel.exe`; it needs nothing else.
   L/C), PIC firmware (store for auto-update, program once, read chip ID),
   Module firmware (update the ESP32 itself, go back to the previous version),
   Wi-Fi (join another network, forget), Bridge, Log.
+- **Bluetooth:** with the module's Bluetooth build (see **Bluetooth LE**
+  above), press **Bluetooth** to operate the tuner without Wi-Fi: the
+  Tuner tab (status, Tune / Bypass / Auto / Reset, manual L/C, band
+  buttons), Follow the radio and the TCP bridge all work over it. Type the
+  name in the box beside it (`ATU-100 WR9R`) or leave it empty for the first
+  ATU-100 found; the app remembers it and reconnects at start. The PIC
+  firmware, Module firmware and Wi-Fi tabs and the saved-settings list need
+  Wi-Fi: **Connect** or **Find** switches back. The module allows one
+  Bluetooth client at a time, so close Bluefy or gpa100_server's link to it
+  first.
 - **Settings** are kept in `%APPDATA%\ATU100-Panel\settings.json`.
 
 ### TCP bridge

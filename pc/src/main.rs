@@ -2,11 +2,14 @@
 //! TCP bridge so other programs can use the tuner (see bridge.rs).
 //!
 //! Talks to the module's web API over Wi-Fi; works without the tuner
-//! connected (Wi-Fi settings, stored PIC firmware, module status).
+//! connected (Wi-Fi settings, stored PIC firmware, module status). With the
+//! module's Bluetooth build it can also operate the tuner over Bluetooth LE
+//! (ble.rs), for portable use; setup and updates stay on Wi-Fi.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod ble;
 mod bridge;
 mod discover;
 mod esp_update;
@@ -52,6 +55,8 @@ struct App {
     // Wi-Fi tab
     new_ssid: String,
     new_psk: String,
+    ble: ble::Ble,
+    ble_edit: String,
     // Band buttons
     follow: follow::Follow,
     show_points: bool,
@@ -80,6 +85,8 @@ impl App {
         let follow = follow::Follow::default();
         follow.apply(&live, settings.follow, &settings.rigctld);
         let mut app = App {
+            ble: ble::Ble::default(),
+            ble_edit: settings.ble_name.clone(),
             follow,
             show_points: false,
             host_edit: settings.host.clone(),
@@ -99,12 +106,38 @@ impl App {
             new_ssid: String::new(),
             new_psk: String::new(),
         };
-        app.find(cc.egui_ctx.clone());
+        if app.settings.bluetooth {
+            app.connect_ble(&cc.egui_ctx);
+        } else {
+            app.find(cc.egui_ctx.clone());
+        }
         app
+    }
+
+    /// Operate the tuner over Bluetooth (the module's Bluetooth build).
+    fn connect_ble(&mut self, ctx: &egui::Context) {
+        let name = self.ble_edit.trim().to_string();
+        self.ble.apply(&self.live, ctx, true, &name);
+        self.settings.bluetooth = true;
+        self.settings.ble_name = name;
+        self.save_settings();
+    }
+
+    /// Back to Wi-Fi.
+    fn stop_ble(&mut self) {
+        if self.live.lock().unwrap().via_ble {
+            self.ble.apply(&self.live, &egui::Context::default(), false, "");
+            self.live.lock().unwrap().log("Bluetooth off; using Wi-Fi");
+        }
+        if self.settings.bluetooth {
+            self.settings.bluetooth = false;
+            self.save_settings();
+        }
     }
 
     /// Search for the module (starting with the saved address) in the background.
     fn find(&mut self, ctx: egui::Context) {
+        self.stop_ble();
         let live = self.live.clone();
         let last = self.host_edit.clone();
         {
@@ -134,6 +167,7 @@ impl App {
     }
 
     fn connect(&mut self, host: String) {
+        self.stop_ble();
         let mut l = self.live.lock().unwrap();
         l.host = host.trim().to_string();
         l.connected = false;
@@ -162,8 +196,27 @@ impl App {
         });
     }
 
+    /// Run an operating request over whichever link is in use (Wi-Fi or
+    /// Bluetooth) in the background and log the result.
+    fn run_link(&self, what: &'static str, f: impl FnOnce(&live::Link) -> api::Result<String> + Send + 'static) {
+        let live = self.live.clone();
+        let Some(link) = live.lock().unwrap().link() else {
+            live.lock().unwrap().log(format!("{what}: not connected"));
+            return;
+        };
+        std::thread::spawn(move || {
+            let r = f(&link);
+            let mut l = live.lock().unwrap();
+            match r {
+                Ok(msg) if msg.is_empty() => l.log(format!("{what}: done")),
+                Ok(msg) => l.log(format!("{what}: {msg}")),
+                Err(e) => l.log(format!("{what} failed: {e}")),
+            }
+        });
+    }
+
     fn send(&self, cmd: Cmd) {
-        self.run("command", move |c| c.send(cmd).map(|_| format!("{cmd:?} sent")));
+        self.run_link("command", move |c| c.send(cmd).map(|_| format!("{cmd:?} sent")));
     }
 
     fn read_hex(&self) -> Option<Vec<u8>> {
@@ -183,9 +236,9 @@ impl App {
     // ---------------------------------------------------------------- UI
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let (connected, host, searching, error, tuner) = {
+        let (connected, host, searching, error, tuner, via_ble, ble_name) = {
             let l = self.live.lock().unwrap();
-            (l.connected, l.host.clone(), l.searching.clone(), l.error.clone(), l.tuner_online())
+            (l.connected, l.host.clone(), l.searching.clone(), l.error.clone(), l.tuner_online(), l.via_ble, l.ble_name.clone())
         };
         ui.horizontal(|ui| {
             ui.label("Module:");
@@ -199,9 +252,30 @@ impl App {
                 self.find(ui.ctx().clone());
             }
             ui.separator();
+            ui.add(egui::TextEdit::singleline(&mut self.ble_edit).desired_width(110.0).hint_text("ATU-100 …"))
+                .on_hover_text("Bluetooth name, such as ATU-100 WR9R. Leave empty for the first ATU-100 found.");
+            let ble_button = if via_ble { "Bluetooth ✔" } else { "Bluetooth" };
+            if ui
+                .add_enabled(searching.is_none(), egui::Button::new(ble_button).selected(via_ble))
+                .on_hover_text("Operate the tuner over Bluetooth (the module's Bluetooth build). Connect or Find goes back to Wi-Fi.")
+                .clicked()
+            {
+                self.connect_ble(ui.ctx());
+            }
+            ui.separator();
             if let Some(m) = &searching {
                 ui.spinner();
                 ui.label(m);
+            } else if via_ble && connected {
+                ui.colored_label(GOOD, format!("● Bluetooth {ble_name}"));
+                if tuner {
+                    ui.colored_label(GOOD, "● tuner");
+                } else {
+                    ui.colored_label(WARN, "○ tuner not talking");
+                }
+            } else if via_ble {
+                ui.spinner();
+                ui.colored_label(WARN, error.clone().unwrap_or_else(|| "Bluetooth…".into()));
             } else if connected {
                 ui.colored_label(GOOD, format!("● module {host}"));
                 if tuner {
@@ -216,7 +290,7 @@ impl App {
             }
         });
         // Remember a host that answered.
-        if connected && !host.is_empty() && self.settings.host != host {
+        if connected && !via_ble && !host.is_empty() && self.settings.host != host {
             self.settings.host = host.clone();
             self.host_edit = host;
             self.save_settings();
@@ -387,7 +461,7 @@ impl App {
                         let text = if saved { text.color(if on { Color32::WHITE } else { GOOD }) } else { text };
                         let tip = if saved { "Set the L/C saved for this band" } else { "Nothing saved yet: the next good match is" };
                         if ui.add(egui::Button::new(text).selected(on)).on_hover_text(tip).clicked() {
-                            self.run("band", move |c| c.report(&format!("band={b}")));
+                            self.run_link("band", move |c| c.report(&format!("band={b}")));
                         }
                     }
                 });
@@ -398,7 +472,11 @@ impl App {
                 let note = st.band_note.as_deref().filter(|n| !n.is_empty() && connected);
                 ui.label(note.unwrap_or("Pick the radio's band. The last good match there is set before you transmit, and new ones are saved."));
             }
-            ui.add_enabled_ui(connected && known, |ui| self.points_list(ui, has, st));
+            if self.live.lock().unwrap().via_ble {
+                ui.label("Saved settings can be listed and changed over Wi-Fi.");
+            } else {
+                ui.add_enabled_ui(connected && known, |ui| self.points_list(ui, has, st));
+            }
         });
     }
 
@@ -873,6 +951,11 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default_margins().show(ui, |ui| {
             self.tabs(ui);
+            let via_ble = self.live.lock().unwrap().via_ble;
+            if via_ble && matches!(self.tab, Tab::Firmware | Tab::Module | Tab::Wifi) {
+                ui.label("This needs Wi-Fi. Bluetooth is for operating the tuner; press Connect or Find to use Wi-Fi.");
+                return;
+            }
             match self.tab {
                 Tab::Tuner => {
                     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| self.tuner_tab(ui));

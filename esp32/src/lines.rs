@@ -6,7 +6,7 @@
 //! ```text
 //! STATUS               -> STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100
 //!                                ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0
-//!                                freq=14074000 band=20m tx=0
+//!                                freq=14074000 band=20m saved=40m,20m tx=0
 //! WATCH ON | WATCH OFF -> OK; while on, a STATUS line is sent whenever it changes
 //! TUNE                 -> OK            start a tune (key the radio for it)
 //! BYPASS ON | OFF      -> OK
@@ -26,7 +26,7 @@
 //! ```
 //!
 //! Errors are `ERR <message>`. The STATUS fields match the bridge's, with
-//! freq, band and tx added at the end, so a parser for one reads the other.
+//! saved and tx added at the end, so a parser for one reads the other.
 //!
 //! FREQ and BAND go to the band memory (memory.rs) exactly as
 //! `POST /api/freq` does, so a frequency from Bluetooth sets the saved L/C
@@ -60,12 +60,16 @@ pub fn band_name(hz: u64) -> Option<&'static str> {
     band_index(hz).map(|i| BANDS[i].name)
 }
 
+/// freq, band and the bands with saved settings (`saved=40m,20m` or `saved=none`).
 fn freq_fields(s: &Shared) -> String {
     let t = s.mem.tuned();
+    let saved: Vec<&str> =
+        BANDS.iter().enumerate().filter(|(b, _)| !s.mem.points(*b).is_empty()).map(|(_, x)| x.name).collect();
     format!(
-        "freq={} band={}",
+        "freq={} band={} saved={}",
         t.map_or(0, Tuned::hz),
-        t.and_then(Tuned::band).map_or("none", |b| BANDS[b].name)
+        t.and_then(Tuned::band).map_or("none", |b| BANDS[b].name),
+        if saved.is_empty() { "none".to_string() } else { saved.join(",") }
     )
 }
 
