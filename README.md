@@ -227,7 +227,9 @@ BLE write) on the same
 characteristic, the same commands as the TCP bridge above, answered by the
 module itself, plus `FREQ`, `FREQ <hz>` and `BAND`; `STATUS` adds
 `freq=<hz> band=<name> tx=0|1` at the end. Text never holds `0xFE`/`0xFD`,
-so the server's CI-V parser skips it. One client at a time, like the amp.
+so the server's CI-V parser skips it. One client at a time, like the amp,
+but the newest connection wins, so a client that lost the link gets back at
+once.
 Wi-Fi keeps working alongside (the two share the radio).
 
 It is off in the normal build. To build it (PowerShell, in `esp32/`):
@@ -325,9 +327,9 @@ The exe is `pc\target\release\atu100-panel.exe`; it needs nothing else.
   name in the box beside it (`ATU-100 WR9R`) or leave it empty for the first
   ATU-100 found; the app remembers it and reconnects at start. The PIC
   firmware, Module firmware and Wi-Fi tabs and the saved-settings list need
-  Wi-Fi: **Connect** or **Find** switches back. The module allows one
-  Bluetooth client at a time, so close Bluefy or gpa100_server's link to it
-  first.
+  Wi-Fi: **Connect** or **Find** switches back. The module serves one
+  Bluetooth client at a time and the newest connection takes over, so close
+  Bluefy or gpa100_server's link to it first, or they take turns.
 - **Settings** are kept in `%APPDATA%\ATU100-Panel\settings.json`.
 
 ### TCP bridge

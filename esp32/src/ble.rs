@@ -5,8 +5,10 @@
 //! response, notify). The server connects to it as the central, exactly as
 //! it does to the amp, and keeps a second, separate link for the amp. CI-V
 //! frequency and TX-state frames come in on it (civ.rs); the tuner's own
-//! text commands share it (lines.rs). One client at a time, like the amp:
-//! advertising stops while a client is connected and starts again after.
+//! text commands share it (lines.rs). One client at a time, like the amp,
+//! but the newest wins: advertising stays on while connected, and a new
+//! connection replaces the old one, so a client that saw the link drop can
+//! come straight back without waiting for the tuner to notice.
 //!
 //! Wi-Fi keeps running alongside; the two share the radio.
 
@@ -217,11 +219,10 @@ fn fail() -> EspError {
 
 impl Server {
     fn on_gap(&self, ev: BleGapEvent) -> Result<(), EspError> {
-        // One client at a time, like the amp: no advertising while connected.
+        // Advertising stays on while a client is connected, so a client whose
+        // side saw the link drop can come straight back (see PeerConnected).
         if let BleGapEvent::AdvertisingConfigured(_) = ev {
-            if self.state.lock().unwrap().conn.is_none() {
-                self.gap.start_advertising()?;
-            }
+            self.gap.start_advertising()?;
         }
         Ok(())
     }
@@ -315,7 +316,18 @@ impl Server {
                     conn_params.interval_ms, conn_params.timeout_ms
                 );
                 log_err(self.gap.set_conn_params_conf(addr, CONN_MIN_MS, CONN_MAX_MS, 0, CONN_TIMEOUT_MS));
-                self.state.lock().unwrap().conn = Some(Conn {
+                let mut st = self.state.lock().unwrap();
+                // One client at a time: the newest wins. When a client's side
+                // has given up on a link (it saw it drop), the tuner may not
+                // know yet; it would otherwise sit out the supervision timeout
+                // before the client could connect again.
+                if let Some(old) = st.conn.take() {
+                    let end = format!("replaced by a new connection after {} s", old.since.elapsed().as_secs());
+                    info!("Bluetooth: {} {end}", old.addr);
+                    *self.last_end.lock().unwrap() = Some(end);
+                    unsafe { esp_idf_svc::sys::esp_ble_gatts_close(gatt_if, old.id) };
+                }
+                st.conn = Some(Conn {
                     id: conn_id,
                     addr,
                     since: Instant::now(),
@@ -325,18 +337,24 @@ impl Server {
                     rx: Rx::default(),
                     session: Session::default(),
                 });
+                drop(st);
+                // Connecting stops advertising; start it again.
+                log_err(self.gap.start_advertising());
             }
-            GattsEvent::PeerDisconnected { addr, reason, .. } => {
+            GattsEvent::PeerDisconnected { conn_id, addr, reason } => {
                 let mut st = self.state.lock().unwrap();
-                if let Some(c) = st.conn.take_if(|c| c.addr == addr) {
+                // By id: a client that came back has the same address.
+                if let Some(c) = st.conn.take_if(|c| c.id == conn_id) {
                     let end = format!("{reason:?} after {} s", c.since.elapsed().as_secs());
                     info!("Bluetooth: {addr} disconnected: {end}");
                     *self.last_end.lock().unwrap() = Some(end);
+                    drop(st);
+                    // The radio's state is only as good as the link that told us.
+                    *self.radio.lock().unwrap() = Radio::default();
+                } else {
+                    info!("Bluetooth: {addr} old link closed ({reason:?})");
                 }
-                drop(st);
-                // The radio's state is only as good as the link that told us.
-                *self.radio.lock().unwrap() = Radio::default();
-                self.gap.start_advertising()?;
+                log_err(self.gap.start_advertising());
             }
             GattsEvent::Mtu { conn_id, mtu } => {
                 if let Some(c) = self.state.lock().unwrap().conn.as_mut().filter(|c| c.id == conn_id) {
