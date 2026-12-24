@@ -59,6 +59,12 @@ const WATCH_PERIOD: Duration = Duration::from_millis(250);
 /// memory learns only while the frequency keeps being reported, and
 /// gpa100_server pushes it only when it changes.
 const POLL_PERIOD: Duration = Duration::from_secs(3);
+/// Connection parameters asked of the client after it connects: 15-30 ms
+/// interval, no latency, 6 s supervision timeout. A long timeout rides out
+/// the gaps when Wi-Fi has the shared radio; Windows may pick its own.
+const CONN_MIN_MS: u32 = 15;
+const CONN_MAX_MS: u32 = 30;
+const CONN_TIMEOUT_MS: u32 = 6000;
 
 type Driver = BtDriver<'static, Ble>;
 type Gap = EspBleGap<'static, Ble, Arc<Driver>>;
@@ -67,6 +73,7 @@ type Gatts = EspGatts<'static, Ble, Arc<Driver>>;
 struct Conn {
     id: ConnectionId,
     addr: BdAddr,
+    since: Instant,
     subscribed: bool,
     mtu: u16,
     /// The client has sent CI-V (gpa100_server does; phone apps and the
@@ -110,6 +117,8 @@ struct Server {
     callsign: Mutex<String>,
     boot: Instant,
     jobs: Mutex<Sender<Job>>,
+    /// Why the last link ended and how long it lasted, for the next greeting.
+    last_end: Mutex<Option<String>>,
 }
 
 /// Letters, digits, '/' and '-', up to MAX_CALLSIGN, upper-cased.
@@ -154,6 +163,7 @@ pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedR
         callsign: Mutex::new(callsign),
         boot,
         jobs: Mutex::new(jobs),
+        last_end: Mutex::new(None),
     });
 
     {
@@ -299,11 +309,16 @@ impl Server {
                     self.state.lock().unwrap().cccd = Some(attr_handle);
                 }
             }
-            GattsEvent::PeerConnected { conn_id, addr, .. } => {
-                info!("Bluetooth: {addr} connected");
+            GattsEvent::PeerConnected { conn_id, addr, conn_params, .. } => {
+                info!(
+                    "Bluetooth: {addr} connected, interval {} ms, timeout {} ms",
+                    conn_params.interval_ms, conn_params.timeout_ms
+                );
+                log_err(self.gap.set_conn_params_conf(addr, CONN_MIN_MS, CONN_MAX_MS, 0, CONN_TIMEOUT_MS));
                 self.state.lock().unwrap().conn = Some(Conn {
                     id: conn_id,
                     addr,
+                    since: Instant::now(),
                     subscribed: false,
                     mtu: DEFAULT_MTU,
                     civ: false,
@@ -311,11 +326,12 @@ impl Server {
                     session: Session::default(),
                 });
             }
-            GattsEvent::PeerDisconnected { addr, .. } => {
-                info!("Bluetooth: {addr} disconnected");
+            GattsEvent::PeerDisconnected { addr, reason, .. } => {
                 let mut st = self.state.lock().unwrap();
-                if st.conn.as_ref().is_some_and(|c| c.addr == addr) {
-                    st.conn = None;
+                if let Some(c) = st.conn.take_if(|c| c.addr == addr) {
+                    let end = format!("{reason:?} after {} s", c.since.elapsed().as_secs());
+                    info!("Bluetooth: {addr} disconnected: {end}");
+                    *self.last_end.lock().unwrap() = Some(end);
                 }
                 drop(st);
                 // The radio's state is only as good as the link that told us.
@@ -406,7 +422,8 @@ impl Server {
         match job {
             Job::Subscribed(id) => {
                 // Greet, then ask for the frequency as the amp does.
-                self.send_text(id, &lines::greeting(self.boot.elapsed()));
+                let end = self.last_end.lock().unwrap().clone();
+                self.send_text(id, &lines::greeting(self.boot.elapsed(), end.as_deref()));
                 self.send(id, &civ::READ_FREQUENCY);
             }
             Job::Civ(frame) => self.on_civ(&frame),

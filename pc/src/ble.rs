@@ -32,6 +32,9 @@ pub const NAME_PREFIX: &str = "ATU";
 
 const SCAN_TIME: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(5);
+/// After a link that was up drops, try again this soon, first with the
+/// device already known (no scan): the tuner advertises again at once.
+const QUICK_RETRY: Duration = Duration::from_millis(500);
 /// Ask for STATUS this often too, in case a WATCH line was lost.
 const REFRESH: Duration = Duration::from_secs(5);
 /// Safe write size before any MTU exchange (23 - 3).
@@ -90,8 +93,10 @@ impl Ble {
                         return;
                     }
                 };
+                let mut known: Option<(Peripheral, String)> = None;
                 while current() {
-                    let e = match session(&central, &name, &live, &ctx, &current).await {
+                    let (r, was_up) = session(&central, &name, &mut known, &live, &ctx, &current).await;
+                    let e = match r {
                         Ok(()) => "link closed".to_string(),
                         Err(e) => e,
                     };
@@ -110,7 +115,7 @@ impl Ble {
                         l.seq += 1;
                     }
                     ctx.request_repaint();
-                    sleep(RETRY).await;
+                    sleep(if was_up { QUICK_RETRY } else { RETRY }).await;
                 }
             });
         });
@@ -179,22 +184,46 @@ async fn send_line(p: &Peripheral, ch: &Characteristic, line: &str) -> Result<()
     write(p, ch, format!("{line}\n").as_bytes()).await
 }
 
-/// One connection, until it drops or the link is turned off.
+async fn connect(p: &Peripheral, wait: Duration) -> Result<(), String> {
+    timeout(wait, p.connect())
+        .await
+        .map_err(|_| "Bluetooth connect timed out".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// One connection, until it drops or the link is turned off. Reconnects to
+/// `known` (the tuner found last time) before scanning again. Also returns
+/// whether the link was up, which makes the next try a quick one.
 async fn session(
     central: &Adapter,
     name: &str,
+    known: &mut Option<(Peripheral, String)>,
     live: &LiveRef,
     ctx: &egui::Context,
     current: &(dyn Fn() -> bool + Send + Sync),
-) -> Result<(), String> {
-    let (p, found_name) = find(central, name).await?;
-    timeout(Duration::from_secs(15), p.connect())
-        .await
-        .map_err(|_| "Bluetooth connect timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+) -> (Result<(), String>, bool) {
+    let quick = match known.take() {
+        Some((p, n)) if connect(&p, Duration::from_secs(5)).await.is_ok() => Some((p, n)),
+        _ => None,
+    };
+    let (p, found_name) = match quick {
+        Some(k) => k,
+        None => {
+            let found = match find(central, name).await {
+                Ok(f) => f,
+                Err(e) => return (Err(e), false),
+            };
+            if let Err(e) = connect(&found.0, Duration::from_secs(15)).await {
+                return (Err(e), false);
+            }
+            found
+        }
+    };
     let result = run(central, &p, &found_name, live, ctx, current).await;
+    let was_up = live.lock().unwrap().ble.is_some() || result.as_ref().is_err_and(|e| e.starts_with("link lost"));
     let _ = p.disconnect().await;
-    result
+    *known = Some((p, found_name));
+    (result, was_up)
 }
 
 async fn run(

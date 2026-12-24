@@ -55,7 +55,8 @@ pub struct Session {
 
 /// First line to a new client: also says how long the module has been up
 /// and why it last restarted, so a dropped link can be told from a restart.
-pub fn greeting(now: Duration) -> String {
+/// `last_end`: why the previous Bluetooth link ended, if one did.
+pub fn greeting(now: Duration, last_end: Option<&str>) -> String {
     use esp_idf_svc::sys;
     let why = match unsafe { sys::esp_reset_reason() } {
         sys::esp_reset_reason_t_ESP_RST_POWERON => "power on",
@@ -68,7 +69,8 @@ pub fn greeting(now: Duration) -> String {
         sys::esp_reset_reason_t_ESP_RST_EXT => "reset pin",
         _ => "other",
     };
-    format!("ATU-100 ready, up {} s, last start: {why}. Type HELP.", now.as_secs())
+    let link = last_end.map(|e| format!(", last link ended: {e}")).unwrap_or_default();
+    format!("ATU-100 ready, up {} s, last start: {why}{link}. Type HELP.", now.as_secs())
 }
 
 pub fn band_name(hz: u64) -> Option<&'static str> {
