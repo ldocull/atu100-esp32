@@ -53,7 +53,23 @@ pub struct Session {
     pub last_sent: String,
 }
 
-pub const GREETING: &str = "ATU-100 ready. Type HELP.";
+/// First line to a new client: also says how long the module has been up
+/// and why it last restarted, so a dropped link can be told from a restart.
+pub fn greeting(now: Duration) -> String {
+    use esp_idf_svc::sys;
+    let why = match unsafe { sys::esp_reset_reason() } {
+        sys::esp_reset_reason_t_ESP_RST_POWERON => "power on",
+        sys::esp_reset_reason_t_ESP_RST_SW => "restart",
+        sys::esp_reset_reason_t_ESP_RST_PANIC => "crash",
+        sys::esp_reset_reason_t_ESP_RST_INT_WDT | sys::esp_reset_reason_t_ESP_RST_TASK_WDT | sys::esp_reset_reason_t_ESP_RST_WDT => {
+            "watchdog"
+        }
+        sys::esp_reset_reason_t_ESP_RST_BROWNOUT => "brownout",
+        sys::esp_reset_reason_t_ESP_RST_EXT => "reset pin",
+        _ => "other",
+    };
+    format!("ATU-100 ready, up {} s, last start: {why}. Type HELP.", now.as_secs())
+}
 
 pub fn band_name(hz: u64) -> Option<&'static str> {
     let hz = u32::try_from(hz).ok()?;

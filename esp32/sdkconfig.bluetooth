@@ -16,3 +16,6 @@ CONFIG_BT_GATTC_ENABLE=n
 CONFIG_BT_BLE_SMP_ENABLE=n
 # Wi-Fi and Bluetooth share the radio
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+# Bluedroid's callback task: the default 3 KB leaves little room for Rust
+# (src/ble.rs keeps the callback small and does the work on its own thread).
+CONFIG_BT_BTC_TASK_STACK_SIZE=6144

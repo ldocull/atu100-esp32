@@ -105,6 +105,7 @@ impl Ble {
                         }
                         l.ble = None;
                         l.connected = false;
+                        l.status = None; // nothing known until the next STATUS
                         l.error = Some(e);
                         l.seq += 1;
                     }
@@ -229,10 +230,14 @@ async fn run(
     let mut in_civ = false;
     let mut refresh = interval(REFRESH);
     let mut health = interval(Duration::from_secs(1));
+    // Seconds in a row that Windows said "not connected"; one can be a blip.
+    let mut not_connected = 0;
+    let since = Instant::now();
+    let lost = |why: &str| Err(format!("link lost after {} s ({why})", since.elapsed().as_secs()));
     loop {
         tokio::select! {
             n = notes.next() => {
-                let Some(n) = n else { return Err("link lost".into()) };
+                let Some(n) = n else { return lost("notifications stopped") };
                 if n.uuid != CHAR_UUID {
                     continue;
                 }
@@ -263,7 +268,7 @@ async fn run(
             ev = events.next() => {
                 if let Some(CentralEvent::DeviceDisconnected(id)) = ev {
                     if id == p.id() {
-                        return Err("link lost".into());
+                        return lost("Windows reported a disconnect");
                     }
                 }
             }
@@ -271,8 +276,13 @@ async fn run(
                 if !current() {
                     return Ok(());
                 }
-                if !p.is_connected().await.unwrap_or(false) {
-                    return Err("link lost".into());
+                if p.is_connected().await.unwrap_or(false) {
+                    not_connected = 0;
+                } else {
+                    not_connected += 1;
+                    if not_connected >= 3 {
+                        return lost("not connected for 3 s");
+                    }
                 }
             }
         }

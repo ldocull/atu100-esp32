@@ -10,6 +10,7 @@
 //!
 //! Wi-Fi keeps running alongside; the two share the radio.
 
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,6 +90,16 @@ struct State {
 /// page and, later, the tuning memory.
 pub type RadioRef = Arc<Mutex<Radio>>;
 
+/// Work handed from the Bluetooth stack's callback to the "ble" thread.
+/// The callback runs on Bluedroid's BTC task, whose stack (3 KB by default)
+/// is too small for formatting STATUS lines and the band memory, so it only
+/// splits what arrived and queues it.
+enum Job {
+    Subscribed(ConnectionId),
+    Civ(Vec<u8>),
+    Line(ConnectionId, String),
+}
+
 struct Server {
     gap: Gap,
     gatts: Gatts,
@@ -98,6 +109,7 @@ struct Server {
     nvs: EspDefaultNvsPartition,
     callsign: Mutex<String>,
     boot: Instant,
+    jobs: Mutex<Sender<Job>>,
 }
 
 /// Letters, digits, '/' and '-', up to MAX_CALLSIGN, upper-cased.
@@ -131,6 +143,7 @@ pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedR
     let bt = Arc::new(BtDriver::<Ble>::new(modem, Some(nvs.clone()))?);
     let radio: RadioRef = Arc::new(Mutex::new(Radio::default()));
     let callsign = load_callsign(&nvs);
+    let (jobs, queue) = channel::<Job>();
     let server = Arc::new(Server {
         gap: EspBleGap::new(bt.clone())?,
         gatts: EspGatts::new(bt)?,
@@ -140,6 +153,7 @@ pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedR
         nvs,
         callsign: Mutex::new(callsign),
         boot,
+        jobs: Mutex::new(jobs),
     });
 
     {
@@ -152,16 +166,25 @@ pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedR
     }
     server.gatts.register_app(APP_ID)?;
 
-    // WATCH ON: send the STATUS line whenever it changes. This thread also
-    // keeps `server` (and the driver) alive for good.
+    // Answers what arrives (Job), and for WATCH ON sends the STATUS line
+    // whenever it changes. This thread also keeps `server` (and the driver)
+    // alive for good.
     std::thread::Builder::new()
-        .name("ble-watch".into())
-        .stack_size(6 * 1024)
+        .name("ble".into())
+        .stack_size(10 * 1024)
         .spawn(move || {
             let mut last_poll = Instant::now();
+            let mut last_watch = Instant::now();
             loop {
-                std::thread::sleep(WATCH_PERIOD);
-                server.watch_tick();
+                match queue.recv_timeout(WATCH_PERIOD) {
+                    Ok(job) => server.run_job(job),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                if last_watch.elapsed() >= WATCH_PERIOD {
+                    last_watch = Instant::now();
+                    server.watch_tick();
+                }
                 if last_poll.elapsed() >= POLL_PERIOD {
                     last_poll = Instant::now();
                     server.poll_freq();
@@ -352,11 +375,9 @@ impl Server {
             let was = conn.subscribed;
             conn.subscribed = value.first().is_some_and(|v| v & 0x01 != 0);
             if conn.subscribed && !was {
-                // Greet, then ask for the frequency as the amp does.
                 let id = conn.id;
                 drop(st);
-                self.send_text(id, lines::GREETING);
-                self.send(id, &civ::READ_FREQUENCY);
+                self.queue(Job::Subscribed(id));
             }
             return GattStatus::Ok;
         }
@@ -368,12 +389,29 @@ impl Server {
         let id = conn.id;
         drop(st);
         for item in items {
-            match item {
-                Item::Civ(frame) => self.on_civ(&frame),
-                Item::Line(line) => self.on_line(id, &line),
-            }
+            self.queue(match item {
+                Item::Civ(frame) => Job::Civ(frame),
+                Item::Line(line) => Job::Line(id, line),
+            });
         }
         GattStatus::Ok
+    }
+
+    fn queue(&self, job: Job) {
+        let _ = self.jobs.lock().unwrap().send(job);
+    }
+
+    /// On the "ble" thread.
+    fn run_job(&self, job: Job) {
+        match job {
+            Job::Subscribed(id) => {
+                // Greet, then ask for the frequency as the amp does.
+                self.send_text(id, &lines::greeting(self.boot.elapsed()));
+                self.send(id, &civ::READ_FREQUENCY);
+            }
+            Job::Civ(frame) => self.on_civ(&frame),
+            Job::Line(id, line) => self.on_line(id, &line),
+        }
     }
 
     fn on_civ(&self, frame: &[u8]) {
