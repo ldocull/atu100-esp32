@@ -42,6 +42,10 @@ pub const MAX_CALLSIGN: usize = 10;
 const NVS_NS: &str = "ble";
 const NVS_CALL: &str = "call";
 pub const SERVICE_UUID: u16 = 0xFFE0;
+/// The same UUID on the Bluetooth base (0000FFE0-0000-1000-8000-00805F9B34FB).
+/// ESP-IDF takes advertised service UUIDs only as 128-bit values (a 2-byte
+/// one is ESP_ERR_INVALID_ARG) and sends ones on the base as 16-bit.
+const SERVICE_UUID_ADV: u128 = 0x0000_FFE0_0000_1000_8000_0080_5F9B_34FB;
 pub const CHAR_UUID: u16 = 0xFFE1;
 const CCCD_UUID: u16 = 0x2902;
 const APP_ID: u16 = 0;
@@ -194,7 +198,7 @@ impl Server {
         self.gap.set_device_name(&name)?;
         self.gap.set_adv_conf(&AdvConfiguration {
             include_name: true,
-            service_uuid: Some(BtUuid::uuid16(SERVICE_UUID)),
+            service_uuid: Some(BtUuid::uuid128(SERVICE_UUID_ADV)),
             flag: 0x06, // general discoverable, BLE only
             ..Default::default()
         })
@@ -226,7 +230,8 @@ impl Server {
             GattsEvent::ServiceRegistered { status, app_id } if app_id == APP_ID => {
                 ok(status)?;
                 self.state.lock().unwrap().gatt_if = Some(gatt_if);
-                self.advertise()?;
+                // The service goes up even if advertising can't be set.
+                log_err(self.advertise());
                 self.gatts.create_service(
                     gatt_if,
                     &GattServiceId { id: GattId { uuid: BtUuid::uuid16(SERVICE_UUID), inst_id: 0 }, is_primary: true },
