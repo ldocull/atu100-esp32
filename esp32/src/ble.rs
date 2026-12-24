@@ -68,6 +68,9 @@ struct Conn {
     addr: BdAddr,
     subscribed: bool,
     mtu: u16,
+    /// The client has sent CI-V (gpa100_server does; phone apps and the
+    /// Windows app don't), so it answers frequency polls.
+    civ: bool,
     rx: Rx,
     session: Session,
 }
@@ -280,6 +283,7 @@ impl Server {
                     addr,
                     subscribed: false,
                     mtu: DEFAULT_MTU,
+                    civ: false,
                     rx: Rx::default(),
                     session: Session::default(),
                 });
@@ -360,6 +364,7 @@ impl Server {
             return GattStatus::Error;
         }
         let items = conn.rx.push(value);
+        conn.civ |= items.iter().any(|i| matches!(i, Item::Civ(_)));
         let id = conn.id;
         drop(st);
         for item in items {
@@ -379,10 +384,12 @@ impl Server {
         }
     }
 
-    /// Ask the connected client for the frequency (`FE FE A4 E0 03 FD`).
+    /// Ask the connected client for the frequency (`FE FE A4 E0 03 FD`),
+    /// only if it speaks CI-V: one poll goes out on subscribing, and a
+    /// client that answers it keeps getting them.
     fn poll_freq(&self) {
         let id = match self.state.lock().unwrap().conn.as_ref() {
-            Some(c) if c.subscribed => c.id,
+            Some(c) if c.subscribed && c.civ => c.id,
             _ => return,
         };
         self.send(id, &civ::READ_FREQUENCY);
