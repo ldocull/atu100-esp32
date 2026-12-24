@@ -9,6 +9,8 @@
 mod api;
 mod bridge;
 mod discover;
+mod esp_update;
+mod follow;
 mod live;
 mod settings;
 
@@ -24,6 +26,7 @@ use settings::Settings;
 enum Tab {
     Tuner,
     Firmware,
+    Module,
     Wifi,
     Bridge,
     Log,
@@ -42,11 +45,25 @@ struct App {
     // Firmware tab
     hex_path: String,
     write_eeprom: bool,
+    // Module firmware tab
+    bin_path: String,
+    bin: Option<BinFile>,
+    confirm_back: bool,
     // Wi-Fi tab
     new_ssid: String,
     new_psk: String,
+    // Band buttons
+    follow: follow::Follow,
+    show_points: bool,
     // Bridge tab
     port_edit: String,
+}
+
+/// The chosen .bin file, read again when it changes on disk.
+struct BinFile {
+    path: String,
+    modified: Option<std::time::SystemTime>,
+    build: std::result::Result<api::Build, String>,
 }
 
 const GOOD: Color32 = Color32::from_rgb(90, 200, 120);
@@ -60,7 +77,11 @@ impl App {
         live::spawn_poller(live.clone(), cc.egui_ctx.clone());
         let bridge = bridge::Bridge::new();
         bridge.apply(&live, settings.bridge_enabled, settings.bridge_port, settings.bridge_lan);
+        let follow = follow::Follow::default();
+        follow.apply(&live, settings.follow, &settings.rigctld);
         let mut app = App {
+            follow,
+            show_points: false,
             host_edit: settings.host.clone(),
             port_edit: settings.bridge_port.to_string(),
             hex_path: default_hex(),
@@ -72,6 +93,9 @@ impl App {
             man_cap: 0,
             man_sw: false,
             write_eeprom: false,
+            bin_path: default_bin(),
+            bin: None,
+            confirm_back: false,
             new_ssid: String::new(),
             new_psk: String::new(),
         };
@@ -117,6 +141,7 @@ impl App {
         l.firmware = None;
         l.wifi = None;
         l.pic_job = None;
+        l.esp = None;
     }
 
     /// Run a request to the module in the background and log the result.
@@ -203,6 +228,7 @@ impl App {
             for (t, name) in [
                 (Tab::Tuner, "Tuner"),
                 (Tab::Firmware, "PIC firmware"),
+                (Tab::Module, "Module firmware"),
                 (Tab::Wifi, "Wi-Fi"),
                 (Tab::Bridge, "Bridge"),
                 (Tab::Log, "Log"),
@@ -268,7 +294,10 @@ impl App {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        self.band_group(ui, connected, has, &st);
+
+        ui.add_space(6.0);
         // Commands wait in the module until the tuner talks, so only offer
         // them while it does.
         ui.add_enabled_ui(connected && st.online, |ui| {
@@ -315,6 +344,113 @@ impl App {
                     }
                 });
             });
+        });
+    }
+
+    /// Band buttons, following the radio, and the saved settings.
+    fn band_group(&mut self, ui: &mut egui::Ui, connected: bool, has: bool, st: &api::Status) {
+        let radio = self.live.lock().unwrap().radio.clone();
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Band").strong());
+                let c = ui
+                    .checkbox(&mut self.settings.follow, "Follow the radio")
+                    .on_hover_text("Reads the frequency from Hamlib rigctld, which GPA100 Server runs, so the bands need no clicking.");
+                ui.label("rigctld");
+                let r = ui.add_enabled(
+                    !self.settings.follow,
+                    egui::TextEdit::singleline(&mut self.settings.rigctld).desired_width(120.0),
+                );
+                if c.changed() || r.lost_focus() {
+                    self.save_settings();
+                }
+                if c.changed() {
+                    self.follow.apply(&self.live, self.settings.follow, self.settings.rigctld.trim());
+                }
+                match &radio {
+                    Some(Ok(hz)) => {
+                        ui.colored_label(GOOD, format!("{:.3} MHz", *hz as f64 / 1e6));
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(WARN, e);
+                    }
+                    None => {}
+                }
+            });
+            let known = st.band_note.is_some();
+            ui.add_enabled_ui(connected && known && !self.settings.follow, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for b in api::BANDS {
+                        let on = st.band.as_deref() == Some(b);
+                        let saved = st.saved_bands.iter().any(|s| s == b);
+                        let text = RichText::new(format!(" {b} ")).size(15.0);
+                        let text = if saved { text.color(if on { Color32::WHITE } else { GOOD }) } else { text };
+                        let tip = if saved { "Set the L/C saved for this band" } else { "Nothing saved yet: the next good match is" };
+                        if ui.add(egui::Button::new(text).selected(on)).on_hover_text(tip).clicked() {
+                            self.run("band", move |c| c.report(&format!("band={b}")));
+                        }
+                    }
+                });
+            });
+            if connected && !known {
+                ui.colored_label(WARN, "The module's firmware is too old for band memory: update it on the Module firmware tab.");
+            } else {
+                let note = st.band_note.as_deref().filter(|n| !n.is_empty() && connected);
+                ui.label(note.unwrap_or("Pick the radio's band. The last good match there is set before you transmit, and new ones are saved."));
+            }
+            ui.add_enabled_ui(connected && known, |ui| self.points_list(ui, has, st));
+        });
+    }
+
+    fn points_list(&mut self, ui: &mut egui::Ui, has: bool, st: &api::Status) {
+        ui.horizontal(|ui| {
+            let t = if self.show_points { "Hide saved settings" } else { "Saved settings…" };
+            if ui.button(t).clicked() {
+                self.show_points = !self.show_points;
+                if self.show_points {
+                    self.points("saved settings", |c| c.memory());
+                }
+            }
+            if ui
+                .add_enabled(has && st.band.is_some(), egui::Button::new("Save L/C now"))
+                .on_hover_text("Save the present L/C for this band or frequency. Good matches are saved by themselves while you transmit.")
+                .clicked()
+            {
+                self.points("save", |c| c.save_point());
+            }
+            if let Some(b) = st.band.clone().filter(|b| st.saved_bands.contains(b)) {
+                if ui.button(format!("Forget {b}")).clicked() {
+                    self.points("forget", move |c| c.forget_points(&b));
+                }
+            }
+        });
+        if !self.show_points {
+            return;
+        }
+        let points = self.live.lock().unwrap().points.clone();
+        if points.is_empty() {
+            ui.label("Nothing saved yet.");
+        }
+        egui::Grid::new("points").num_columns(5).spacing([16.0, 2.0]).show(ui, |ui| {
+            for p in points {
+                ui.label(&p.band);
+                ui.label(if p.freq == 0 { "whole band".into() } else { format!("{:.3} MHz", p.freq as f64 / 1e6) });
+                ui.label(format!("ind {} cap {}", p.ind, p.cap));
+                ui.label(if p.sw == 1 { "C at output" } else { "C at input" });
+                ui.label(if p.swr > 0.0 { format!("SWR {:.2}", p.swr) } else { "-".into() });
+                ui.end_row();
+            }
+        });
+    }
+
+    /// A request that answers with the saved settings: keep them for the list.
+    fn points(&self, what: &'static str, f: impl FnOnce(&api::Client) -> api::Result<Vec<api::Point>> + Send + 'static) {
+        let live = self.live.clone();
+        self.run(what, move |c| {
+            let p = f(c)?;
+            let n = p.len();
+            live.lock().unwrap().points = p;
+            Ok(format!("{n} saved"))
         });
     }
 
@@ -414,6 +550,149 @@ impl App {
             ui.colored_label(col, format!("Programmer: {}  {}", j.state, j.msg));
             if j.state == "busy" || j.state == "queued" {
                 ui.add(egui::ProgressBar::new(j.progress as f32 / 100.0).show_percentage());
+            }
+        }
+    }
+
+    /// What is in the chosen .bin file.
+    fn bin_build(&mut self) -> std::result::Result<api::Build, String> {
+        let modified = std::fs::metadata(&self.bin_path).and_then(|m| m.modified()).ok();
+        if let Some(b) = self.bin.as_ref().filter(|b| b.path == self.bin_path && b.modified == modified) {
+            return b.build.clone();
+        }
+        let build = match std::fs::read(&self.bin_path) {
+            Ok(d) => api::Build::from_image(&d)
+                .ok_or_else(|| "not ATU-100 module firmware, or too old for Wi-Fi updates".to_string()),
+            Err(_) => Err("choose atu100-esp32.bin".into()),
+        };
+        self.bin = Some(BinFile { path: self.bin_path.clone(), modified, build: build.clone() });
+        build
+    }
+
+    fn update_module(&self, job: esp_update::Job, ctx: egui::Context) {
+        let client = self.live.lock().unwrap().client();
+        if let Some(c) = client {
+            esp_update::start(self.live.clone(), c, job, ctx);
+        }
+    }
+
+    fn module_tab(&mut self, ui: &mut egui::Ui) {
+        let (connected, esp, job, pic) = {
+            let l = self.live.lock().unwrap();
+            (l.connected, l.esp.clone(), l.esp_job.clone(), l.pic_job.clone())
+        };
+        ui.label("Firmware of the ESP32 module itself. The tuner's own firmware is on the PIC firmware tab.");
+        ui.add_space(6.0);
+        let running_job = job.as_ref().is_some_and(|j| j.ok.is_none());
+        let info = match esp {
+            Some(Ok(f)) => Some(f),
+            Some(Err(e)) if connected && !running_job => {
+                if e.contains("404") {
+                    ui.colored_label(WARN, "The module's firmware is too old for Wi-Fi updates. Flash it once over USB.");
+                } else {
+                    ui.colored_label(BAD, e);
+                }
+                None
+            }
+            _ => {
+                if !connected && !running_job {
+                    ui.label("Not connected to the module.");
+                }
+                None
+            }
+        };
+        if let Some(f) = &info {
+            let show = |b: &Option<api::Build>| b.as_ref().map(|b| b.to_string()).unwrap_or_else(|| "-".into());
+            egui::Grid::new("esp").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.label("Running:");
+                ui.label(show(&f.running));
+                ui.end_row();
+                ui.label("Previous:");
+                ui.label(show(&f.previous));
+                ui.end_row();
+                if f.failed.is_some() {
+                    ui.label("Did not start:");
+                    ui.colored_label(BAD, show(&f.failed));
+                    ui.end_row();
+                }
+            });
+            if f.trial {
+                ui.colored_label(WARN, "New firmware, still being checked.");
+            }
+            if !f.fallback {
+                ui.colored_label(WARN, "The module cannot go back to old firmware by itself. Flash it once over USB to add that.");
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(".bin file:");
+            ui.add(egui::TextEdit::singleline(&mut self.bin_path).desired_width(360.0));
+            if ui.button("Browse…").clicked() {
+                let mut dlg = rfd::FileDialog::new().add_filter("ESP32 firmware", &["bin"]);
+                if let Some(d) = PathBuf::from(&self.bin_path).parent().filter(|d| d.is_dir()) {
+                    dlg = dlg.set_directory(d);
+                }
+                if let Some(p) = dlg.pick_file() {
+                    self.bin_path = p.display().to_string();
+                }
+            }
+        });
+        let file = self.bin_build();
+        match &file {
+            Ok(b) if info.as_ref().is_some_and(|f| f.running.as_ref() == Some(b)) => {
+                ui.label(format!("In the file: {b} (the module runs this)"));
+            }
+            Ok(b) => {
+                ui.label(format!("In the file: {b}"));
+            }
+            Err(e) => {
+                ui.colored_label(WARN, e);
+            }
+        }
+
+        ui.add_space(6.0);
+        let pic_busy = pic.is_some_and(|j| j.state == "busy" || j.state == "queued");
+        let ready = connected && !running_job && !pic_busy && info.as_ref().is_some_and(|f| !f.trial);
+        ui.horizontal(|ui| {
+            let update = ui
+                .add_enabled(ready && file.is_ok(), egui::Button::new("Update module"))
+                .on_hover_text("Sends the file and restarts the module. If the new firmware does not get back on Wi-Fi, the module returns to the one it runs now.");
+            if update.clicked() {
+                match std::fs::read(&self.bin_path) {
+                    Ok(bin) => self.update_module(esp_update::Job::Install(bin), ui.ctx().clone()),
+                    Err(e) => self.live.lock().unwrap().log(format!("cannot read {}: {e}", self.bin_path)),
+                }
+            }
+            let can_go_back = ready && info.as_ref().is_some_and(|f| f.previous.is_some());
+            if !self.confirm_back {
+                if ui.add_enabled(can_go_back, egui::Button::new("Go back to previous")).clicked() {
+                    self.confirm_back = true;
+                }
+            } else {
+                ui.label("Go back?");
+                if ui.add_enabled(can_go_back, egui::Button::new("Yes")).clicked() {
+                    self.confirm_back = false;
+                    self.update_module(esp_update::Job::GoBack, ui.ctx().clone());
+                }
+                if ui.button("No").clicked() {
+                    self.confirm_back = false;
+                }
+            }
+        });
+
+        if let Some(j) = job {
+            ui.add_space(8.0);
+            let col = match j.ok {
+                Some(true) => GOOD,
+                Some(false) => BAD,
+                None => WARN,
+            };
+            ui.colored_label(col, &j.msg);
+            if let Some(p) = j.progress {
+                ui.add(egui::ProgressBar::new(p).show_percentage());
+            } else if j.ok.is_none() {
+                ui.spinner();
             }
         }
     }
@@ -526,12 +805,13 @@ impl App {
         ui.label(RichText::new("Commands (one per line, replies are one line)").strong());
         ui.label(
             RichText::new(
-                "STATUS                 -> STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0\n\
+                "STATUS                 -> STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0 freq=14074000 band=20m\n\
                  WATCH ON | WATCH OFF   -> OK, then a STATUS line whenever it changes\n\
                  TUNE                   -> OK\n\
                  BYPASS ON | OFF        -> OK\n\
                  AUTO ON | OFF          -> OK\n\
                  SET <ind> <cap> <sw>   -> OK   (0-127, 0-127, 0/1)\n\
+                 FREQ <hz> | BAND <20m> -> OK band=20m   recalls the saved L/C\n\
                  RESET | WAKE           -> OK\n\
                  HELP | QUIT\n\
                  Errors: ERR <message>",
@@ -563,6 +843,12 @@ fn big(ui: &mut egui::Ui, label: &str, value: Option<String>, col: Color32) {
     });
 }
 
+/// The ESP32 build output (build-all.bat), if it is on this PC.
+fn default_bin() -> String {
+    let p = "D:\\atu-tgt\\atu100-esp32.bin";
+    if std::path::Path::new(p).is_file() { p.into() } else { String::new() }
+}
+
 /// The PIC build output, if this app sits in the project folder.
 fn default_hex() -> String {
     let candidates = [
@@ -588,8 +874,11 @@ impl eframe::App for App {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             self.tabs(ui);
             match self.tab {
-                Tab::Tuner => self.tuner_tab(ui),
+                Tab::Tuner => {
+                    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| self.tuner_tab(ui));
+                }
                 Tab::Firmware => self.firmware_tab(ui),
+                Tab::Module => self.module_tab(ui),
                 Tab::Wifi => self.wifi_tab(ui),
                 Tab::Bridge => self.bridge_tab(ui),
                 Tab::Log => self.log_tab(ui),

@@ -26,6 +26,13 @@ pub struct Status {
     pub display: Option<bool>,
     pub disp_type: Option<u8>,
     pub pic_fp: Option<String>,
+    /// Hz; 0 when only the band is known
+    pub freq: Option<u32>,
+    pub band: Option<String>,
+    /// what the module's tuning memory did last; absent in older firmware
+    pub band_note: Option<String>,
+    #[serde(default)]
+    pub saved_bands: Vec<String>,
 }
 
 impl Status {
@@ -33,6 +40,27 @@ impl Status {
     pub fn has_tuner_data(&self) -> bool {
         self.swr.is_some()
     }
+}
+
+/// The bands the module knows (esp32/src/tune_memory.rs).
+pub const BANDS: [&str; 11] = ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"];
+
+/// One saved setting, from GET /api/memory.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Point {
+    pub band: String,
+    /// Hz; 0 when saved for the band
+    pub freq: u32,
+    pub ind: u8,
+    pub cap: u8,
+    pub sw: u8,
+    /// 0 when not measured
+    pub swr: f32,
+}
+
+#[derive(Deserialize)]
+struct Memory {
+    points: Vec<Point>,
 }
 
 /// GET /api/pic/firmware
@@ -49,6 +77,46 @@ pub struct Firmware {
     pub up_to_date: bool,
     #[serde(default)]
     pub note: String,
+}
+
+/// One build of the module's own firmware.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Build {
+    pub version: String,
+    /// UTC
+    pub built: String,
+}
+
+impl std::fmt::Display for Build {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} built {} UTC", self.version, self.built)
+    }
+}
+
+impl Build {
+    /// Reads the app descriptor at the start of an ESP32 .bin file, with the
+    /// same checks as the module (esp32/src/ota.rs).
+    pub fn from_image(bin: &[u8]) -> Option<Build> {
+        let d = bin.get(32..32 + 256)?;
+        let text = |at: usize, len: usize| {
+            d[at..at + len].iter().take_while(|&&b| b != 0).map(|&b| b as char).collect::<String>()
+        };
+        (bin[0] == 0xE9 && d[..4] == 0xABCD_5432u32.to_le_bytes() && text(48, 32) == "atu100-esp32")
+            .then(|| Build { version: text(16, 32), built: format!("{} {}", text(96, 16), text(80, 16)) })
+    }
+}
+
+/// GET /api/esp/firmware: the module's own firmware.
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct EspFirmware {
+    pub running: Option<Build>,
+    /// just updated, and not yet sure to be kept
+    pub trial: bool,
+    /// the module can go back by itself when an update does not start
+    pub fallback: bool,
+    pub previous: Option<Build>,
+    /// an update that was tried and given up
+    pub failed: Option<Build>,
 }
 
 /// GET /api/wifi
@@ -160,6 +228,53 @@ impl Client {
         self.get_json("/api/pic/firmware")
     }
 
+    pub fn esp_firmware(&self) -> Result<EspFirmware> {
+        self.get_json("/api/esp/firmware")
+    }
+
+    /// Send new firmware for the module itself. `progress` gets the number
+    /// of bytes sent. Returns the build it restarts with.
+    pub fn update_esp(&self, bin: &[u8], progress: impl FnMut(usize)) -> Result<Build> {
+        struct Counting<'a, F>(&'a [u8], usize, F);
+        impl<F: FnMut(usize)> std::io::Read for Counting<'_, F> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let max = buf.len().min(4096);
+                let n = std::io::Read::read(&mut self.0, &mut buf[..max])?;
+                self.1 += n;
+                (self.2)(self.1);
+                Ok(n)
+            }
+        }
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(300)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut body = Counting(bin, 0, progress);
+        let r = agent
+            .post(format!("{}/api/esp/firmware", self.base))
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", bin.len().to_string())
+            .header("X-ATU-Update", "1")
+            .send(ureq::SendBody::from_reader(&mut body));
+        Self::new_build(r)
+    }
+
+    /// Restart the module with the firmware it ran before.
+    pub fn esp_go_back(&self) -> Result<Build> {
+        let url = format!("{}/api/esp/rollback", self.base);
+        Self::new_build(self.agent.post(url).header("X-ATU-Update", "1").send_empty())
+    }
+
+    fn new_build(r: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Build> {
+        #[derive(Deserialize)]
+        struct New {
+            new: Build,
+        }
+        serde_json::from_str::<New>(&Self::finish(r)?).map(|n| n.new).map_err(|e| e.to_string())
+    }
+
     pub fn wifi(&self) -> Result<Wifi> {
         self.get_json("/api/wifi")
     }
@@ -171,6 +286,36 @@ impl Client {
     pub fn send(&self, cmd: Cmd) -> Result<()> {
         let url = format!("{}/api/cmd?{}", self.base, cmd.query());
         Self::finish(self.agent.post(url).send_empty()).map(|_| ())
+    }
+
+    /// Tell the module where the radio is: `hz=14074000` or `band=20m`.
+    /// Returns the band, or "none" outside the bands.
+    pub fn report(&self, what: &str) -> Result<String> {
+        let url = format!("{}/api/freq?{what}", self.base);
+        let text = Self::finish(self.agent.post(url).send_empty()).map_err(too_old)?;
+        let s: ReportReply = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        Ok(s.band.unwrap_or_else(|| "none".into()))
+    }
+
+    /// Everything the tuning memory holds.
+    pub fn memory(&self) -> Result<Vec<Point>> {
+        self.get_json::<Memory>("/api/memory").map(|m| m.points)
+    }
+
+    /// Save the present L/C for the present band or frequency.
+    pub fn save_point(&self) -> Result<Vec<Point>> {
+        let url = format!("{}/api/memory", self.base);
+        Self::points(Self::finish(self.agent.post(url).send_empty())?)
+    }
+
+    /// Forget one band, or "all".
+    pub fn forget_points(&self, band: &str) -> Result<Vec<Point>> {
+        let url = format!("{}/api/memory?band={band}", self.base);
+        Self::points(Self::finish(self.agent.delete(url).call())?)
+    }
+
+    fn points(text: String) -> Result<Vec<Point>> {
+        serde_json::from_str::<Memory>(&text).map(|m| m.points).map_err(|e| e.to_string())
     }
 
     /// Keep a .hex file in the module for automatic update.
@@ -208,6 +353,19 @@ impl Client {
     pub fn forget_wifi(&self) -> Result<()> {
         let url = format!("{}/api/wifi/forget", self.base);
         Self::finish(self.agent.post(url).send_empty()).map(|_| ())
+    }
+}
+
+#[derive(Deserialize)]
+struct ReportReply {
+    band: Option<String>,
+}
+
+fn too_old(e: String) -> String {
+    if e == "HTTP 404" || e == "HTTP 405" {
+        "the module's firmware is too old for this: update it first".into()
+    } else {
+        e
     }
 }
 

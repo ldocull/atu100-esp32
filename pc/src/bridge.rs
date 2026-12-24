@@ -7,12 +7,18 @@
 //! ```text
 //! STATUS               -> STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100
 //!                                ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0
+//!                                freq=14074000 band=20m
 //! WATCH ON | WATCH OFF -> OK; while on, a STATUS line is sent whenever it changes
 //! TUNE                 -> OK            start a tune (key the radio for it)
 //! BYPASS ON | OFF      -> OK
 //! AUTO ON | OFF        -> OK
 //! SET <ind> <cap> <sw> -> OK            ind/cap 0-127, sw 0/1
 //! RESET                -> OK            L and C to zero
+//! FREQ <hz>            -> OK band=20m   the radio's frequency: recalls the saved L/C.
+//!                                Send it on every change, and repeat it every few seconds
+//! FREQ                 -> FREQ 14074000 band=20m   (FREQ none before one arrives)
+//! BAND <name>          -> OK band=20m   only the band is known
+//! BAND                 -> BAND 20m      (BAND none outside the ham bands)
 //! WAKE                 -> OK            turn the tuner's display on
 //! HELP                 -> HELP <command list>
 //! QUIT                 -> BYE
@@ -154,7 +160,7 @@ fn handle(line: &str, live: &LiveRef, watch: &mut bool) -> String {
     let args: Vec<&str> = words.collect();
     let cmd = match verb.as_str() {
         "STATUS" => return status_line(live),
-        "HELP" => return "HELP STATUS | WATCH ON|OFF | TUNE | BYPASS ON|OFF | AUTO ON|OFF | SET ind cap sw | RESET | WAKE | QUIT".into(),
+        "HELP" => return "HELP STATUS | WATCH ON|OFF | TUNE | BYPASS ON|OFF | AUTO ON|OFF | SET ind cap sw | RESET | WAKE | FREQ [hz] | BAND [name] | QUIT".into(),
         "QUIT" | "EXIT" => return "BYE".into(),
         "WATCH" => {
             return match on_off(args.first().copied()) {
@@ -165,6 +171,7 @@ fn handle(line: &str, live: &LiveRef, watch: &mut bool) -> String {
                 None => "ERR use WATCH ON or WATCH OFF".into(),
             }
         }
+        "FREQ" | "BAND" => return freq_or_band(&verb, args.first().copied(), live),
         "TUNE" => Cmd::Tune,
         "RESET" => Cmd::Reset,
         "WAKE" => Cmd::Wake,
@@ -209,13 +216,56 @@ fn handle(line: &str, live: &LiveRef, watch: &mut bool) -> String {
     }
 }
 
+/// FREQ and BAND. These work with the tuner silent too: the module keeps
+/// the setting until the tuner talks and there is no RF.
+fn freq_or_band(verb: &str, arg: Option<&str>, live: &LiveRef) -> String {
+    let (client, st) = {
+        let l = live.lock().unwrap();
+        if !l.connected {
+            return "ERR module not connected".into();
+        }
+        (l.client(), l.status.clone().unwrap_or_default())
+    };
+    let Some(arg) = arg else {
+        let band = st.band.as_deref().unwrap_or("none");
+        return match (verb, st.freq.unwrap_or(0)) {
+            ("BAND", _) => format!("BAND {band}"),
+            (_, 0) => "FREQ none".into(),
+            (_, hz) => format!("FREQ {hz} band={band}"),
+        };
+    };
+    let what = if verb == "BAND" {
+        match crate::api::BANDS.iter().find(|b| b.eq_ignore_ascii_case(arg)) {
+            Some(b) => format!("band={b}"),
+            None => return "ERR use BAND <160m..6m>, for example BAND 20m".into(),
+        }
+    } else {
+        match arg.parse::<u32>() {
+            Ok(hz) if (100_000..=500_000_000).contains(&hz) => format!("hz={hz}"),
+            _ => return "ERR use FREQ <hz>, for example FREQ 14074000".into(),
+        }
+    };
+    match client.map(|c| c.report(&what)) {
+        Some(Ok(band)) => {
+            // so a FREQ or BAND right after this doesn't answer from the last poll
+            if let Some(st) = &mut live.lock().unwrap().status {
+                st.freq = Some(if verb == "FREQ" { arg.parse().unwrap_or(0) } else { 0 });
+                st.band = (band != "none").then(|| band.clone());
+            }
+            format!("OK band={band}")
+        }
+        Some(Err(e)) => format!("ERR {e}"),
+        None => "ERR module not connected".into(),
+    }
+}
+
 /// One STATUS line from the latest poll.
 pub fn status_line(live: &LiveRef) -> String {
     let l = live.lock().unwrap();
     let b = |v: Option<bool>| if v.unwrap_or(false) { 1 } else { 0 };
     match (&l.status, l.connected) {
         (Some(s), true) if s.online && s.has_tuner_data() => format!(
-            "STATUS module=1 tuner=1 swr={:.2} power={:.1} l_uh={:.2} c_pf={} ind={} cap={} sw={} auto={} bypass={} tuning={} overload={}",
+            "STATUS module=1 tuner=1 swr={:.2} power={:.1} l_uh={:.2} c_pf={} ind={} cap={} sw={} auto={} bypass={} tuning={} overload={} freq={} band={}",
             s.swr.unwrap_or(0.0),
             s.power_w.unwrap_or(0.0),
             s.l_uh.unwrap_or(0.0),
@@ -227,6 +277,8 @@ pub fn status_line(live: &LiveRef) -> String {
             b(s.bypass),
             b(s.tuning),
             b(s.overload),
+            s.freq.unwrap_or(0),
+            s.band.as_deref().unwrap_or("none"),
         ),
         (_, true) => "STATUS module=1 tuner=0".into(),
         _ => "STATUS module=0 tuner=0".into(),

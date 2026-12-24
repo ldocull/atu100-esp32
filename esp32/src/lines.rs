@@ -14,10 +14,12 @@
 //! SET <ind> <cap> <sw> -> OK            ind/cap 0-127, sw 0/1
 //! RESET                -> OK            L and C to zero
 //! WAKE                 -> OK            turn the tuner's display on
-//! FREQ                 -> FREQ 14074000 band=20m   (FREQ none before one arrives)
-//! FREQ <hz>            -> OK band=20m   set it by hand (normally it comes as CI-V)
+//! FREQ                 -> FREQ 14074000 band=20m   (FREQ none if only the band is known)
+//! FREQ <hz>            -> OK band=20m   the radio's frequency (normally it comes as CI-V)
 //! BAND                 -> BAND 20m      (BAND none outside the ham bands)
+//! BAND <name>          -> OK            only the band is known, like a band button
 //! CALLSIGN             -> CALLSIGN WR9R (Bluetooth only; see ble.rs)
+//! HEAP                 -> HEAP free=123456 min=98765 largest=65536   (bytes)
 //! CALLSIGN <call>|NONE -> OK name=ATU-100 WR9R
 //! HELP                 -> HELP <command list>
 //! QUIT                 -> BYE
@@ -25,15 +27,22 @@
 //!
 //! Errors are `ERR <message>`. The STATUS fields match the bridge's, with
 //! freq, band and tx added at the end, so a parser for one reads the other.
+//!
+//! FREQ and BAND go to the band memory (memory.rs) exactly as
+//! `POST /api/freq` does, so a frequency from Bluetooth sets the saved L/C
+//! before transmitting just as one over Wi-Fi does, and either link sees
+//! what the other set.
+
+use std::time::Duration;
 
 use crate::link::{flags, Command};
+use crate::memory::{band_by_name, Tuned};
 use crate::tune_memory::{band_index, BANDS};
-use crate::SharedRef;
+use crate::{Shared, SharedRef};
 
-/// What the radio side has told us (CI-V frames from the server).
+/// What the radio side has told us that the band memory doesn't keep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Radio {
-    pub freq_hz: Option<u64>,
     pub tx: bool,
 }
 
@@ -51,10 +60,19 @@ pub fn band_name(hz: u64) -> Option<&'static str> {
     band_index(hz).map(|i| BANDS[i].name)
 }
 
-fn freq_fields(radio: &Radio) -> String {
-    match radio.freq_hz {
-        Some(hz) => format!("freq={hz} band={}", band_name(hz).unwrap_or("none")),
-        None => "freq=0 band=none".into(),
+fn freq_fields(s: &Shared) -> String {
+    let t = s.mem.tuned();
+    format!(
+        "freq={} band={}",
+        t.map_or(0, Tuned::hz),
+        t.and_then(Tuned::band).map_or("none", |b| BANDS[b].name)
+    )
+}
+
+/// Tell the band memory where the radio is; `now` is time since boot.
+pub fn report_freq(shared: &SharedRef, hz: u64, now: Duration) {
+    if let Ok(hz) = u32::try_from(hz) {
+        shared.lock().unwrap().mem.report(Tuned::Freq(hz), now);
     }
 }
 
@@ -66,17 +84,18 @@ fn on_off(arg: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Answer one line. `radio` may be changed (FREQ <hz>).
-pub fn handle(line: &str, shared: &SharedRef, radio: &mut Radio, session: &mut Session) -> String {
+/// Answer one line. `now` is time since boot.
+pub fn handle(line: &str, shared: &SharedRef, radio: &Radio, session: &mut Session, now: Duration) -> String {
     let mut words = line.split_whitespace();
     let verb = words.next().unwrap_or("").to_ascii_uppercase();
     let args: Vec<&str> = words.collect();
     let cmd = match verb.as_str() {
         "STATUS" => return status_line(shared, radio),
         "HELP" => {
-            return "HELP STATUS | WATCH ON|OFF | TUNE | BYPASS ON|OFF | AUTO ON|OFF | SET ind cap sw | RESET | WAKE | FREQ [hz] | BAND | CALLSIGN [call] | QUIT".into()
+            return "HELP STATUS | WATCH ON|OFF | TUNE | BYPASS ON|OFF | AUTO ON|OFF | SET ind cap sw | RESET | WAKE | FREQ [hz] | BAND [name] | CALLSIGN [call] | HEAP | QUIT".into()
         }
         "QUIT" | "EXIT" => return "BYE".into(),
+        "HEAP" => return heap_line(),
         "WATCH" => {
             return match on_off(args.first().copied()) {
                 Some(on) => {
@@ -88,13 +107,13 @@ pub fn handle(line: &str, shared: &SharedRef, radio: &mut Radio, session: &mut S
         }
         "FREQ" => {
             return match args.first() {
-                None => match radio.freq_hz {
-                    Some(hz) => format!("FREQ {hz} band={}", band_name(hz).unwrap_or("none")),
-                    None => "FREQ none".into(),
+                None => match shared.lock().unwrap().mem.tuned() {
+                    Some(Tuned::Freq(hz)) => format!("FREQ {hz} band={}", band_name(hz.into()).unwrap_or("none")),
+                    _ => "FREQ none".into(),
                 },
                 Some(v) => match v.parse::<u64>() {
                     Ok(hz) if (100_000..=500_000_000).contains(&hz) => {
-                        radio.freq_hz = Some(hz);
+                        report_freq(shared, hz, now);
                         format!("OK band={}", band_name(hz).unwrap_or("none"))
                     }
                     _ => "ERR use FREQ <hz>, for example FREQ 14074000".into(),
@@ -102,7 +121,19 @@ pub fn handle(line: &str, shared: &SharedRef, radio: &mut Radio, session: &mut S
             }
         }
         "BAND" => {
-            return format!("BAND {}", radio.freq_hz.and_then(band_name).unwrap_or("none"));
+            return match args.first() {
+                None => {
+                    let t = shared.lock().unwrap().mem.tuned();
+                    format!("BAND {}", t.and_then(Tuned::band).map_or("none", |b| BANDS[b].name))
+                }
+                Some(name) => match band_by_name(name) {
+                    Some(b) => {
+                        shared.lock().unwrap().mem.report(Tuned::Band(b), now);
+                        "OK".into()
+                    }
+                    None => "ERR use BAND <160m|80m|60m|40m|30m|20m|17m|15m|12m|10m|6m>".into(),
+                },
+            }
         }
         "TUNE" => Command::Tune,
         "RESET" => Command::Reset,
@@ -157,8 +188,22 @@ pub fn status_line(shared: &SharedRef, radio: &Radio) -> String {
             st.has(flags::BYPASS) as u8,
             st.has(flags::TUNING) as u8,
             st.has(flags::OVERLOAD) as u8,
-            freq_fields(radio),
+            freq_fields(&s),
         ),
-        _ => format!("STATUS module=1 tuner=0 {} tx={tx}", freq_fields(radio)),
+        _ => format!("STATUS module=1 tuner=0 {} tx={tx}", freq_fields(&s)),
     }
+}
+
+/// Free memory now, the least there has been since boot, and the largest
+/// block; for checking the headroom with Wi-Fi and Bluetooth both running.
+pub fn heap_line() -> String {
+    use esp_idf_svc::sys;
+    let (free, min, largest) = unsafe {
+        (
+            sys::esp_get_free_heap_size(),
+            sys::esp_get_minimum_free_heap_size(),
+            sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_8BIT),
+        )
+    };
+    format!("HEAP free={free} min={min} largest={largest}")
 }

@@ -4,13 +4,16 @@
 //! STATUS frame to us, then reads a 7-byte COMMAND frame back.
 //! A command is repeated (same sequence number) until the PIC echoes that
 //! sequence number as `ack_seq` in a STATUS frame; then the next queued
-//! command goes out with a new sequence number.
+//! command goes out with a new sequence number. A command (other than
+//! display text) not acked within `CMD_TTL` is dropped, so that it cannot
+//! run minutes later.
 //!
 //! STATUS frames are 24 bytes (protocol 2: adds the firmware fingerprint
 //! from the PIC's user ID words and the display type) or 16 bytes
 //! (protocol 1, older PIC firmware).
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 pub const I2C_ADDR: u8 = 0x42;
 
@@ -26,6 +29,9 @@ pub const TEXT_COLS: usize = 16;
 
 /// Longest command queue (a full text message is about 35 commands).
 const QUEUE_MAX: usize = 96;
+
+/// How long a tuner command may wait for its ack.
+const CMD_TTL: Duration = Duration::from_secs(5);
 
 pub mod flags {
     pub const AUTO: u8 = 0x01;
@@ -46,6 +52,9 @@ pub enum Command {
     Bypass(bool),
     Auto(bool),
     SetLc { ind: u8, cap: u8, sw: bool },
+    /// The same, but the PIC measures first and skips it if there is RF. It
+    /// acks either way; firmware that doesn't know it acks and does nothing.
+    SetLcNoRf { ind: u8, cap: u8, sw: bool },
     Wake,
     TextClear,
     TextPut { index: u8, chars: [u8; 2] },
@@ -61,6 +70,7 @@ impl Command {
             Command::Bypass(on) => (3, [on as u8, 0, 0]),
             Command::Auto(on) => (4, [on as u8, 0, 0]),
             Command::SetLc { ind, cap, sw } => (5, [ind & 0x7F, cap & 0x7F, sw as u8]),
+            Command::SetLcNoRf { ind, cap, sw } => (10, [ind & 0x7F, cap & 0x7F, sw as u8]),
             Command::Wake => (6, [0; 3]),
             Command::TextClear => (7, [0; 3]),
             Command::TextPut { index, chars } => (8, [index, chars[0], chars[1]]),
@@ -183,7 +193,8 @@ pub fn take_latest_status(buf: &mut Vec<u8>) -> Option<Status> {
 /// Command queue: the front command is offered to the PIC until acked.
 pub struct Outbox {
     seq: u8,
-    queue: VecDeque<Command>,
+    /// each command with the time it was queued
+    queue: VecDeque<(Command, Instant)>,
 }
 
 impl Default for Outbox {
@@ -213,7 +224,7 @@ impl Outbox {
         if self.queue.is_empty() {
             self.next_seq();
         }
-        self.queue.push_back(cmd);
+        self.queue.push_back((cmd, Instant::now()));
     }
 
     /// Queue a text message for the display, replacing one not yet sent.
@@ -239,7 +250,7 @@ impl Outbox {
     /// Remove queued text commands (but not one already being offered).
     fn drop_text(&mut self) {
         let front = self.queue.pop_front();
-        self.queue.retain(|c| !c.is_text());
+        self.queue.retain(|(c, _)| !c.is_text());
         if let Some(f) = front {
             self.queue.push_front(f);
         }
@@ -256,9 +267,26 @@ impl Outbox {
         }
     }
 
+    /// Drop tuner commands that have waited too long. Text has no side
+    /// effects, so it may wait (a tune can keep the PIC away for longer).
+    pub fn expire(&mut self) {
+        let stale = |(c, t): &(Command, Instant)| !c.is_text() && t.elapsed() > CMD_TTL;
+        let front_stale = self.queue.front().is_some_and(stale);
+        self.queue.retain(|e| {
+            let drop = stale(e);
+            if drop {
+                log::warn!("tuner did not confirm {:?}, dropped", e.0);
+            }
+            !drop
+        });
+        if front_stale && !self.queue.is_empty() {
+            self.next_seq();
+        }
+    }
+
     /// First queued non-text command, for the status page.
     pub fn pending(&self) -> Option<Command> {
-        self.queue.iter().copied().find(|c| !c.is_text())
+        self.queue.iter().map(|&(c, _)| c).find(|c| !c.is_text())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -271,7 +299,7 @@ impl Outbox {
     }
 
     pub fn frame(&self) -> [u8; CMD_LEN] {
-        let cmd = self.queue.front().copied().unwrap_or(Command::Nop);
+        let cmd = self.queue.front().map_or(Command::Nop, |&(c, _)| c);
         let (code, args) = cmd.encode();
         let mut f = [CMD_MAGIC, self.seq, code, args[0], args[1], args[2], 0];
         let sum = f[..CMD_LEN - 1].iter().fold(0u8, |a, &x| a.wrapping_add(x));

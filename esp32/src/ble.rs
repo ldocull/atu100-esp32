@@ -11,7 +11,7 @@
 //! Wi-Fi keeps running alongside; the two share the radio.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use enumset::enum_set;
@@ -50,6 +50,10 @@ const DEFAULT_MTU: u16 = 23;
 const MAX_WRITE: u16 = 244;
 /// How often a watching client is checked for a changed STATUS line.
 const WATCH_PERIOD: Duration = Duration::from_millis(250);
+/// How often the tuner asks for the frequency, as the amp does. The band
+/// memory learns only while the frequency keeps being reported, and
+/// gpa100_server pushes it only when it changes.
+const POLL_PERIOD: Duration = Duration::from_secs(3);
 
 type Driver = BtDriver<'static, Ble>;
 type Gap = EspBleGap<'static, Ble, Arc<Driver>>;
@@ -86,6 +90,7 @@ struct Server {
     radio: RadioRef,
     nvs: EspDefaultNvsPartition,
     callsign: Mutex<String>,
+    boot: Instant,
 }
 
 /// Letters, digits, '/' and '-', up to MAX_CALLSIGN, upper-cased.
@@ -115,7 +120,7 @@ fn load_callsign(nvs: &EspDefaultNvsPartition) -> String {
 }
 
 /// Start the BLE service. Keep the returned value alive.
-pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedRef) -> Result<RadioRef> {
+pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedRef, boot: Instant) -> Result<RadioRef> {
     let bt = Arc::new(BtDriver::<Ble>::new(modem, Some(nvs.clone()))?);
     let radio: RadioRef = Arc::new(Mutex::new(Radio::default()));
     let callsign = load_callsign(&nvs);
@@ -127,6 +132,7 @@ pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedR
         radio: radio.clone(),
         nvs,
         callsign: Mutex::new(callsign),
+        boot,
     });
 
     {
@@ -144,11 +150,18 @@ pub fn start(modem: BluetoothModem, nvs: EspDefaultNvsPartition, shared: SharedR
     std::thread::Builder::new()
         .name("ble-watch".into())
         .stack_size(6 * 1024)
-        .spawn(move || loop {
-            std::thread::sleep(WATCH_PERIOD);
-            server.watch_tick();
+        .spawn(move || {
+            let mut last_poll = Instant::now();
+            loop {
+                std::thread::sleep(WATCH_PERIOD);
+                server.watch_tick();
+                if last_poll.elapsed() >= POLL_PERIOD {
+                    last_poll = Instant::now();
+                    server.poll_freq();
+                }
+            }
         })?;
-    info!("Bluetooth LE: starting");
+    info!("Bluetooth LE: starting; {}", lines::heap_line());
     Ok(radio)
 }
 
@@ -354,17 +367,20 @@ impl Server {
     }
 
     fn on_civ(&self, frame: &[u8]) {
-        let mut radio = self.radio.lock().unwrap();
         match civ::parse(frame) {
-            Frame::Frequency(hz) => {
-                if radio.freq_hz != Some(hz) {
-                    info!("Bluetooth: frequency {hz} Hz ({})", lines::band_name(hz).unwrap_or("out of band"));
-                }
-                radio.freq_hz = Some(hz);
-            }
-            Frame::TxState(tx) => radio.tx = tx,
+            Frame::Frequency(hz) => lines::report_freq(&self.shared, hz, self.boot.elapsed()),
+            Frame::TxState(tx) => self.radio.lock().unwrap().tx = tx,
             Frame::Other => {}
         }
+    }
+
+    /// Ask the connected client for the frequency (`FE FE A4 E0 03 FD`).
+    fn poll_freq(&self) {
+        let id = match self.state.lock().unwrap().conn.as_ref() {
+            Some(c) if c.subscribed => c.id,
+            _ => return,
+        };
+        self.send(id, &civ::READ_FREQUENCY);
     }
 
     fn on_line(&self, id: ConnectionId, line: &str) {
@@ -383,10 +399,8 @@ impl Server {
         let reply = if words.next().is_some_and(|v| v.eq_ignore_ascii_case("CALLSIGN")) {
             self.callsign_cmd(words.next())
         } else {
-            let mut radio = *self.radio.lock().unwrap();
-            let reply = lines::handle(line, &self.shared, &mut radio, &mut session);
-            *self.radio.lock().unwrap() = radio;
-            reply
+            let radio = *self.radio.lock().unwrap();
+            lines::handle(line, &self.shared, &radio, &mut session, self.boot.elapsed())
         };
         if reply.starts_with("STATUS") {
             session.last_sent = reply.clone();

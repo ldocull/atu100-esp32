@@ -1,6 +1,10 @@
 # Read by espflash (cargo run / espflash flash) when run from this folder.
 [idf_format_args]
 partition_table = "partitions.csv"
+# The bootloader from this build, not espflash's own: falling back to the
+# previous firmware after a failed Wi-Fi update needs it (sdkconfig.defaults).
+# build.rs puts it there.
+bootloader = ".embuild/bootloader.bin"
 
 [flash]
 size = "4MB"
