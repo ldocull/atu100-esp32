@@ -368,7 +368,7 @@ fn read_hex(req: &mut Req) -> Result<Image, (u16, String)> {
         return Err((413, format!("send the .hex file as the request body (max {MAX_HEX} bytes)")));
     }
     let bad = |e: String| (400u16, format!("bad hex file: {e}"));
-    let mut parser = hex::Parser::new();
+    let mut parser = hex::Parser::new().map_err(|e| (503u16, e))?;
     let mut chunk = [0u8; 1024];
     let mut line: Vec<u8> = Vec::with_capacity(96);
     let mut got = 0;

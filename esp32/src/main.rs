@@ -530,8 +530,8 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
                 let blank = uid.iter().all(|&w| w == hex::BLANK) && p.read_prog(1)[0] == hex::BLANK;
                 let eeprom = p.read_eeprom(16);
                 let eeprom_blank = eeprom.iter().all(|&b| b == 0xFF);
-                let stored = store::load()?;
                 shared.lock().unwrap().fw.attempted = true;
+                let stored = store::load()?;
                 let Some(mut img) = stored else {
                     if blank {
                         if let Some(d) = oled::DisplaySettings::from_eeprom(&eeprom) {

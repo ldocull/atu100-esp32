@@ -2,7 +2,7 @@
 //! partitions.csv), so it survives reboots and can be flashed to the PIC
 //! automatically.
 //!
-//! Layout: 16-byte header, then `Image::to_bytes()`.
+//! Layout: 16-byte header, then the image as `Image::write_to` gives it.
 //!   0  "PHX1"   4  payload length (u32 LE)   8  FNV-1a 32 of the payload
 //!   12 reserved
 
@@ -31,29 +31,37 @@ fn partition() -> anyhow::Result<*const sys::esp_partition_t> {
     Ok(p)
 }
 
-fn fnv32(b: &[u8]) -> u32 {
-    b.iter().fold(0x811c_9dc5u32, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193))
+const FNV_START: u32 = 0x811c_9dc5;
+
+/// FNV-1a of `b`, carrying on from `h`.
+fn fnv32(h: u32, b: &[u8]) -> u32 {
+    b.iter().fold(h, |h, &x| (h ^ x as u32).wrapping_mul(0x0100_0193))
 }
 
 /// Save an image (replaces the one stored).
 pub fn save(img: &Image) -> anyhow::Result<()> {
     let p = partition()?;
-    let payload = img.to_bytes();
+    let len = img.stored_len();
     let size = unsafe { (*p).size } as usize;
-    if HEADER + payload.len() > size {
-        anyhow::bail!("image ({} bytes) does not fit the {size}-byte partition", payload.len());
+    if HEADER + len > size {
+        anyhow::bail!("image ({} bytes) does not fit the {size}-byte partition", len);
     }
+    let erase = (HEADER + len).div_ceil(4096) * 4096;
+    unsafe { sys::esp!(sys::esp_partition_erase_range(p, 0, erase))? };
+    // payload first, header last: a power cut in between leaves no valid header
+    let mut at = HEADER;
+    let mut sum = FNV_START;
+    img.write_to(|b| {
+        unsafe { sys::esp!(sys::esp_partition_write(p, at, b.as_ptr().cast(), b.len()))? };
+        at += b.len();
+        sum = fnv32(sum, b);
+        anyhow::Ok(())
+    })?;
     let mut hdr = [0u8; HEADER];
     hdr[..4].copy_from_slice(MAGIC);
-    hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    hdr[8..12].copy_from_slice(&fnv32(&payload).to_le_bytes());
-    let erase = (HEADER + payload.len()).div_ceil(4096) * 4096;
-    unsafe {
-        sys::esp!(sys::esp_partition_erase_range(p, 0, erase))?;
-        // payload first, header last: a power cut in between leaves no valid header
-        sys::esp!(sys::esp_partition_write(p, HEADER, payload.as_ptr().cast(), payload.len()))?;
-        sys::esp!(sys::esp_partition_write(p, 0, hdr.as_ptr().cast(), HEADER))?;
-    }
+    hdr[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    hdr[8..12].copy_from_slice(&sum.to_le_bytes());
+    unsafe { sys::esp!(sys::esp_partition_write(p, 0, hdr.as_ptr().cast(), HEADER))? };
     Ok(())
 }
 
@@ -70,12 +78,19 @@ pub fn load() -> anyhow::Result<Option<Image>> {
     if HEADER + len > size {
         anyhow::bail!("stored PIC image: bad length");
     }
-    let mut payload = vec![0u8; len];
-    unsafe { sys::esp!(sys::esp_partition_read(p, HEADER, payload.as_mut_ptr().cast(), len))? };
-    if fnv32(&payload) != u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) {
+    let mut at = HEADER;
+    let mut sum = FNV_START;
+    let img = Image::read_from(len, |b| {
+        unsafe { sys::esp!(sys::esp_partition_read(p, at, b.as_mut_ptr().cast(), b.len())) }.map_err(|e| e.to_string())?;
+        at += b.len();
+        sum = fnv32(sum, b);
+        Ok(())
+    })
+    .map_err(anyhow::Error::msg)?;
+    if sum != u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) {
         anyhow::bail!("stored PIC image: checksum error");
     }
-    Image::from_bytes(&payload).map(Some).map_err(anyhow::Error::msg)
+    Ok(Some(img))
 }
 
 /// Forget the stored image.
