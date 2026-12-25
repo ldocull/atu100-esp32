@@ -498,6 +498,7 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
     let _ = bus.led.set_high();
     let mut after = After::Nothing;
     let result = (|| -> Result<String> {
+        let display = if matches!(job, PicJob::Identify) { Default::default() } else { find_display(bus)? };
         let mut p = Icsp::enter(&mut bus.sda, &mut bus.scl, &mut bus.ctl)?;
         match job {
             PicJob::Identify => {
@@ -515,21 +516,18 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
                     hex::user_ids_to_fp(uid)
                 ))
             }
-            PicJob::Program(img, opt) => {
+            PicJob::Program(img, mut opt) => {
+                opt.display = display;
                 let sh = shared.clone();
                 let mut cb = move |m: &str, pc: u8| set_pic(&sh, "busy", m.into(), pc);
-                p.program(&img, &opt, &mut cb)?;
-                Ok(format!(
-                    "programmed and verified{}",
-                    if opt.write_eeprom { " (EEPROM written)" } else { " (EEPROM kept)" }
-                ))
+                let settings = p.program(&img, &opt, &mut cb)?;
+                Ok(format!("programmed and verified ({})", settings_note(settings)))
             }
             PicJob::Auto => {
                 p.check_device()?;
                 let uid = p.read_user_ids();
                 let blank = uid.iter().all(|&w| w == hex::BLANK) && p.read_prog(1)[0] == hex::BLANK;
                 let eeprom = p.read_eeprom(16);
-                let eeprom_blank = eeprom.iter().all(|&b| b == 0xFF);
                 shared.lock().unwrap().fw.attempted = true;
                 let stored = store::load()?;
                 let Some(mut img) = stored else {
@@ -545,15 +543,11 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
                     return Ok("PIC firmware already matches the stored image".into());
                 }
                 img.stamp();
-                let opt = icsp::Options { write_eeprom: eeprom_blank && img.has_eeprom() };
+                let opt = icsp::Options { write_eeprom: false, display };
                 let sh = shared.clone();
                 let mut cb = move |m: &str, pc: u8| set_pic(&sh, "busy", m.into(), pc);
-                p.program(&img, &opt, &mut cb)?;
-                Ok(format!(
-                    "automatic update to {:014X} done{}",
-                    img.fingerprint(),
-                    if opt.write_eeprom { " (blank EEPROM: defaults written)" } else { " (EEPROM kept)" }
-                ))
+                let settings = p.program(&img, &opt, &mut cb)?;
+                Ok(format!("automatic update to {:014X} done ({})", img.fingerprint(), settings_note(settings)))
             }
         }
         // `p` drops here: Vpp off, PIC reset and released
@@ -586,6 +580,25 @@ fn run_job(bus: &mut Bus, shared: &SharedRef, job: PicJob) {
             set_pic(shared, "error", e.to_string(), 0);
         }
     }
+}
+
+fn settings_note(s: icsp::Settings) -> &'static str {
+    match s {
+        icsp::Settings::Kept => "EEPROM kept",
+        icsp::Settings::Filled => "EEPROM was empty: defaults written",
+        icsp::Settings::Replaced => "EEPROM written",
+        icsp::Settings::Missing => "EEPROM is empty and the file has no defaults",
+    }
+}
+
+/// Which display is on the bus. Holds the PIC in reset meanwhile, because it
+/// drives the same two wires.
+fn find_display(bus: &mut Bus) -> Result<[u8; 2]> {
+    bus.ctl.mclr_rst.set_high()?;
+    std::thread::sleep(Duration::from_millis(20));
+    let found = oled::find(&mut bus.i2c, &mut bus.sda, &mut bus.scl);
+    bus.ctl.mclr_rst.set_low()?;
+    found
 }
 
 /// Blank PIC: hold it in reset and draw where to upload firmware.

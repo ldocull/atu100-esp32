@@ -279,9 +279,11 @@ Whenever the PIC reports a different fingerprint (or runs firmware too old
 to report one), the ESP32 waits for 5 s with no RF and no tune, shows
 **PIC update / Do not transmit** on the tuner's display for 3 s, then
 programs and verifies the PIC and resets it. The EEPROM (your settings) is
-kept; it is written from the file only if the PIC's EEPROM is blank. Each
-image is tried once per boot, so a failure doesn't loop; storing the file
-again retries. **Remove stored** turns automatic updates off. The page shows
+kept. If it is empty, on a new PIC or because erasing a read-protected one
+cleared it, the defaults from the file are written, with the display that
+answers on the bus: an OLED (`oled_type` in `cfg.toml` says which kind) or a
+1602 LCD. Each image is tried once per boot, so a failure doesn't loop; storing
+the file again retries. **Remove stored** turns automatic updates off. The page shows
 the stored and running fingerprints and what the updater is doing.
 
 If the PIC never talks after boot (blank, crashed, or no link firmware),
