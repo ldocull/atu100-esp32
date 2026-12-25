@@ -297,6 +297,21 @@ Things to know:
   page while it is up. It only opens when the configured network can't be
   joined.
 
+## Band buttons on a phone (`web/`)
+
+`web/index.html` is a single page of band buttons for the Xiegu GPA100 amp and
+this tuner. It connects to each over Bluetooth LE and sends both the same
+frequency. It needs a browser with Web Bluetooth: the free
+[Bluefy](https://apps.apple.com/app/id1492822055) on an iPhone, or Chrome or
+Edge on a PC. Safari doesn't have it. The page must be served over HTTPS.
+
+- The amp takes one Bluetooth connection at a time, so close gpa100_server or
+  nRF Connect first. The amp must be in **[A]** (automatic) mode with
+  **BLUETOOTH** selected as its channel.
+- The tuner needs the optional Bluetooth build of the ESP32 firmware.
+- The page always tells the amp the radio is receiving. Key the amp with its
+  KEY jack, and don't change bands while transmitting.
+
 ## Windows app (`pc/`)
 
 **ATU-100 Panel** talks to the ESP32 over Wi-Fi through the same web API as
