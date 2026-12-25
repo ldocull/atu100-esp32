@@ -162,7 +162,10 @@ What it shows:
 - Beyond the last point: the line too, but only as far out as the two nearest
   points are apart. Further than that, the nearest point's impedance.
 - Only a band known (a button): the newest setting saved in that band.
-- Points are kept in NVS, one blob per band, at most 24. The `tunemem`
+- A match worse than SWR 1.5 is left out of estimates when it lies between
+  better ones: the maths takes every point for a perfect match.
+- Points are kept in NVS, one blob per band, at most 24. A full band drops
+  the point whose neighbours are closest together. The `tunemem`
   partition stays reserved.
 
 ## Safety rules

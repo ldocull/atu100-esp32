@@ -145,13 +145,17 @@ How it behaves:
   so a radio moved to another band without telling the tuner doesn't spoil
   what is saved. While a program repeats the frequency, saving stays on.
 - With a frequency, settings are kept per 3 kHz, up to 24 per band, and the
-  ones in between are estimated ([how](docs/tuning-memory.md)). With a button
-  there is one per band.
+  ones in between are estimated ([how](docs/tuning-memory.md)). A full band
+  drops the point whose neighbours are closest together, so the points stay
+  spread out. With a button there is one per band.
 - Nothing saved for a band: the relays are left alone.
+- To see everything saved, open **Saved settings** on the module's web page. It
+  has a link to save the table as a CSV file for Excel (also at
+  `http://atu100/api/memory.csv`).
 - With a different antenna, **Forget** the band, or just tune again.
 
 Web API: `POST /api/freq?hz=<hz>` or `?band=20m`; `GET /api/memory` lists what
-is saved, `POST /api/memory` saves the present L/C, `DELETE
+is saved, `GET /api/memory.csv` the same for a spreadsheet, `POST /api/memory` saves the present L/C, `DELETE
 /api/memory?band=20m|all` forgets. `/api/status` adds `freq`, `band`,
 `band_note` and `saved_bands`. The memory is in NVS, so firmware updates over
 Wi-Fi or USB keep it; `--erase-parts nvs` clears it.

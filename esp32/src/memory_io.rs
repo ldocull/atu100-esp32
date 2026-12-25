@@ -5,6 +5,7 @@
 //!   changes, and again every few seconds.
 //! - `POST /api/freq?band=20m`: only the band is known (a band button).
 //! - `GET /api/memory`: everything saved.
+//! - `GET /api/memory.csv`: the same as a file for a spreadsheet.
 //! - `POST /api/memory`: save the relays as they are for the present band
 //!   or frequency.
 //! - `DELETE /api/memory?band=20m`, or `?band=all`: forget.
@@ -15,6 +16,7 @@ use std::time::Duration;
 use anyhow::Result;
 use esp_idf_svc::http::server::EspHttpServer;
 use esp_idf_svc::http::Method;
+use esp_idf_svc::io::Write as _;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use log::{info, warn};
 
@@ -167,6 +169,19 @@ pub fn register(server: &mut EspHttpServer<'static>, shared: &SharedRef, boot: s
         server.fn_handler("/api/memory", Method::Get, move |req| {
             let body = memory_json(&shared.lock().unwrap());
             reply_json(req, 200, &body)
+        })?;
+    }
+    {
+        let shared = shared.clone();
+        server.fn_handler("/api/memory.csv", Method::Get, move |req| -> Result<()> {
+            let body = shared.lock().unwrap().mem.csv();
+            let headers = [
+                ("Content-Type", "text/csv; charset=utf-8"),
+                ("Content-Disposition", "attachment; filename=\"atu100-tunes.csv\""),
+                ("Cache-Control", "no-store"),
+            ];
+            req.into_response(200, None, &headers)?.write_all(body.as_bytes())?;
+            Ok(())
         })?;
     }
     {
