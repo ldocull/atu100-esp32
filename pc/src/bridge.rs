@@ -204,7 +204,7 @@ fn handle(line: &str, live: &LiveRef, watch: &mut bool) -> String {
         if !l.tuner_online() {
             return "ERR tuner not talking to the module".into();
         }
-        l.client()
+        l.link()
     };
     match client.map(|c| c.send(cmd)) {
         Some(Ok(())) => {
@@ -224,7 +224,7 @@ fn freq_or_band(verb: &str, arg: Option<&str>, live: &LiveRef) -> String {
         if !l.connected {
             return "ERR module not connected".into();
         }
-        (l.client(), l.status.clone().unwrap_or_default())
+        (l.link(), l.status.clone().unwrap_or_default())
     };
     let Some(arg) = arg else {
         let band = st.band.as_deref().unwrap_or("none");

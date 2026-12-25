@@ -14,9 +14,18 @@
 //!   transmitting (memory.rs).
 //! - Wi-Fi with a setup access point; the IP address is shown on the
 //!   tuner's display. Web page at http://<ip>/.
+//! - Optional (`--features bluetooth`): a Bluetooth LE link that looks like
+//!   a Xiegu GPA100 to gpa100_server, carrying the radio's frequency (CI-V)
+//!   and the tuner's text commands. See ble.rs.
 
+#[cfg(feature = "bluetooth")]
+mod ble;
+#[cfg(feature = "bluetooth")]
+mod civ;
 mod hex;
 mod icsp;
+#[cfg(feature = "bluetooth")]
+mod lines;
 mod link;
 mod memory;
 mod memory_io;
@@ -221,7 +230,22 @@ fn main() -> Result<()> {
     }
 
     // ---- Wi-Fi
-    let mut wifi = BlockingWifi::wrap(EspWifi::new(p.modem, sysloop.clone(), Some(nvs.clone()))?, sysloop)?;
+    #[cfg(not(feature = "bluetooth"))]
+    let wifi_modem = p.modem;
+    #[cfg(feature = "bluetooth")]
+    let (wifi_modem, bt_modem) = p.modem.split();
+    // Bluetooth (optional build) starts first: away from any network, joining
+    // Wi-Fi takes most of a minute before giving up, and Bluetooth is what
+    // is used then.
+    #[cfg(feature = "bluetooth")]
+    let _radio = match ble::start(bt_modem, nvs.clone(), shared.clone(), boot) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            warn!("Bluetooth did not start: {e}");
+            None
+        }
+    };
+    let mut wifi = BlockingWifi::wrap(EspWifi::new(wifi_modem, sysloop.clone(), Some(nvs.clone()))?, sysloop)?;
     let creds = wifi::load_creds(&nvs);
     let info = wifi::start(&mut wifi, creds.as_ref())?;
     {

@@ -6,3 +6,7 @@
 wifi_ssid = ""
 wifi_psk = ""
 hostname = "atu100"
+# Bluetooth build only: advertised as "ATU-100 <callsign>" (plain "ATU-100"
+# when empty). Up to 10 letters, digits, '/' or '-'. Can also be changed
+# over Bluetooth with the CALLSIGN command.
+callsign = ""

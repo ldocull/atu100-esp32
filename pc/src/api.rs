@@ -44,6 +44,25 @@ impl Status {
 
 /// The bands the module knows (esp32/src/tune_memory.rs).
 pub const BANDS: [&str; 11] = ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"];
+/// Their edges in Hz, in the same order.
+const EDGES: [(u32, u32); 11] = [
+    (1_800_000, 2_000_000),
+    (3_500_000, 4_000_000),
+    (5_250_000, 5_450_000),
+    (7_000_000, 7_300_000),
+    (10_100_000, 10_150_000),
+    (14_000_000, 14_350_000),
+    (18_068_000, 18_168_000),
+    (21_000_000, 21_450_000),
+    (24_890_000, 24_990_000),
+    (28_000_000, 29_700_000),
+    (50_000_000, 54_000_000),
+];
+
+/// The band a frequency is in, or "none".
+pub fn band_of(hz: u32) -> &'static str {
+    EDGES.iter().position(|(lo, hi)| (*lo..=*hi).contains(&hz)).map_or("none", |i| BANDS[i])
+}
 
 /// One saved setting, from GET /api/memory.
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -155,6 +174,19 @@ pub enum Cmd {
 }
 
 impl Cmd {
+    /// The same command as a text line (bridge and Bluetooth).
+    pub fn line(self) -> String {
+        let b = |on: bool| if on { "ON" } else { "OFF" };
+        match self {
+            Cmd::Tune => "TUNE".into(),
+            Cmd::Reset => "RESET".into(),
+            Cmd::Wake => "WAKE".into(),
+            Cmd::Bypass(on) => format!("BYPASS {}", b(on)),
+            Cmd::Auto(on) => format!("AUTO {}", b(on)),
+            Cmd::SetLc { ind, cap, sw } => format!("SET {} {} {}", ind.min(127), cap.min(127), sw as u8),
+        }
+    }
+
     fn query(self) -> String {
         let b = |on: bool| if on { 1 } else { 0 };
         match self {

@@ -200,6 +200,52 @@ curl.exe -H "X-ATU-Update: 1" --data-binary "@D:/atu-tgt/atu100-esp32.bin" http:
 curl.exe http://atu100/api/esp/firmware
 ```
 
+### Bluetooth LE (optional build)
+
+For portable use the tuner can also be reached over Bluetooth LE, and it
+looks like a second Xiegu GPA100 to
+[gpa100_server](https://github.com/ldocull/gpa100_server): service `0xFFE0`,
+characteristic `0xFFE1` (write, write without response, notify), advertised
+as **ATU-100** or **ATU-100 &lt;callsign&gt;** (for example `ATU-100 WR9R`),
+with the FFE0 UUID in the advertisement too. The GPA100 advertises FFE0 with
+no name, so a name starting `ATU` marks the tuner. Set the callsign with
+`callsign = "WR9R"` in `cfg.toml`, or over Bluetooth with `CALLSIGN WR9R`
+(saved; `CALLSIGN NONE` clears it, `CALLSIGN` alone reads it), up to 10
+letters, digits, `/` or `-`. The server keeps two links, one to the amp and one to the
+tuner, and sends both the same CI-V frames (IC-705 style, radio `0xA4`,
+controller `0xE0`):
+
+| Server sends | Tuner does |
+|---|---|
+| `FE FE E0 A4 03 <5 BCD bytes> FD` (also cmd `00`) | takes the frequency, and from it the band |
+| `FE FE E0 A4 1C 00 <00/01> FD` | notes TX state |
+
+When a client turns on notifications the tuner sends a greeting line and
+asks for the frequency itself (`FE FE A4 E0 03 FD`), as the amp does. The
+tuner's own commands go as text lines (ended by CR, LF or the end of the
+BLE write) on the same
+characteristic, the same commands as the TCP bridge above, answered by the
+module itself, plus `FREQ`, `FREQ <hz>` and `BAND`; `STATUS` adds
+`freq=<hz> band=<name> tx=0|1` at the end. Text never holds `0xFE`/`0xFD`,
+so the server's CI-V parser skips it. One client at a time, like the amp,
+but the newest connection wins, so a client that lost the link gets back at
+once.
+Wi-Fi keeps working alongside (the two share the radio).
+
+It is off in the normal build. To build it (PowerShell, in `esp32/`):
+
+```powershell
+$env:ESP_IDF_SDKCONFIG_DEFAULTS = "$PWD\sdkconfig.defaults;$PWD\sdkconfig.bluetooth"
+$env:CARGO_TARGET_DIR = "D:/atu-tgt-bt"
+cargo build --release --features bluetooth
+```
+
+or run the `ESP32: Build with Bluetooth` task. It builds into its own
+folder so switching between the two builds doesn't rebuild ESP-IDF each
+time. To try it without the server, any BLE terminal app (nRF Connect,
+LightBlue, Serial Bluetooth Terminal) can connect to **ATU-100**, turn on
+notifications on `FFE1` and write `STATUS`, `WATCH ON` or `FREQ 14074000`.
+
 ### Programming the PIC from the ESP32
 
 Open the web page, expand **PIC firmware**, pick `pic/build/ATU100-ESP32.hex`
@@ -274,6 +320,16 @@ The exe is `pc\target\release\atu100-panel.exe`; it needs nothing else.
   L/C), PIC firmware (store for auto-update, program once, read chip ID),
   Module firmware (update the ESP32 itself, go back to the previous version),
   Wi-Fi (join another network, forget), Bridge, Log.
+- **Bluetooth:** with the module's Bluetooth build (see **Bluetooth LE**
+  above), press **Bluetooth** to operate the tuner without Wi-Fi: the
+  Tuner tab (status, Tune / Bypass / Auto / Reset, manual L/C, band
+  buttons), Follow the radio and the TCP bridge all work over it. Type the
+  name in the box beside it (`ATU-100 WR9R`) or leave it empty for the first
+  ATU-100 found; the app remembers it and reconnects at start. The PIC
+  firmware, Module firmware and Wi-Fi tabs and the saved-settings list need
+  Wi-Fi: **Connect** or **Find** switches back. The module serves one
+  Bluetooth client at a time and the newest connection takes over, so close
+  Bluefy or gpa100_server's link to it first, or they take turns.
 - **Settings** are kept in `%APPDATA%\ATU100-Panel\settings.json`.
 
 ### TCP bridge

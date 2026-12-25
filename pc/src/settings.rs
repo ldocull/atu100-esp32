@@ -18,11 +18,15 @@ pub struct Settings {
     pub rigctld: String,
     /// Last folder a .hex file was opened from.
     pub hex_dir: String,
+    /// Connect over Bluetooth at start instead of Wi-Fi.
+    pub bluetooth: bool,
+    /// Bluetooth name to look for ("ATU-100 WR9R"); empty: the first "ATU…".
+    pub ble_name: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { host: String::new(), bridge_enabled: true, bridge_port: 4590, bridge_lan: false, follow: false, rigctld: "127.0.0.1:4532".into(), hex_dir: String::new() }
+        Settings { host: String::new(), bridge_enabled: true, bridge_port: 4590, bridge_lan: false, follow: false, rigctld: "127.0.0.1:4532".into(), hex_dir: String::new(), bluetooth: false, ble_name: String::new() }
     }
 }
 

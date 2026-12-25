@@ -96,7 +96,8 @@ fn run(addr: &str, live: &LiveRef, current: &dyn Fn() -> bool) -> String {
                 show(live, current, Ok(hz));
                 let (client, host) = {
                     let l = live.lock().unwrap();
-                    (l.client().filter(|_| l.connected), l.host.clone())
+                    let to = if l.via_ble { format!("ble:{}", l.ble_name) } else { l.host.clone() };
+                    (l.link().filter(|_| l.connected), to)
                 };
                 let due = sent.as_ref().is_none_or(|(h, to, at)| *h != hz || *to != host || at.elapsed() >= REPEAT);
                 if let Some(c) = client.filter(|_| due && current()) {
