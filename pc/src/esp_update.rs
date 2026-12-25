@@ -18,10 +18,13 @@ pub enum Job {
 /// stop first; allow for that and two restarts.
 const WATCH: Duration = Duration::from_secs(330);
 
-pub fn start(live: LiveRef, client: Client, job: Job, ctx: egui::Context) {
-    live.lock().unwrap().esp_job = Some(EspJob { msg: "starting".into(), ..Default::default() });
+/// `host` is the address `client` talks to. Every message starts with it: the
+/// address box may say something else by now, and there may be two tuners.
+pub fn start(live: LiveRef, host: String, client: Client, job: Job, ctx: egui::Context) {
+    live.lock().unwrap().esp_job = Some(EspJob { msg: format!("{host}: starting"), ..Default::default() });
     std::thread::spawn(move || {
         let show = |msg: String, progress: Option<f32>| {
+            let msg = format!("{host}: {msg}");
             let mut l = live.lock().unwrap();
             if l.esp_job.as_ref().is_none_or(|j| j.msg != msg) {
                 l.log(format!("module firmware: {msg}"));
@@ -32,7 +35,7 @@ pub fn start(live: LiveRef, client: Client, job: Job, ctx: egui::Context) {
         };
         let r = run(&client, job, &show, Duration::from_secs(2));
         let ok = r.is_ok();
-        let msg = r.unwrap_or_else(|e| e);
+        let msg = format!("{host}: {}", r.unwrap_or_else(|e| e));
         let esp = client.esp_firmware();
         let mut l = live.lock().unwrap();
         l.log(format!("module firmware: {msg}"));

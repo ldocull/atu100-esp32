@@ -10,3 +10,6 @@ hostname = "atu100"
 # when empty). Up to 10 letters, digits, '/' or '-'. Can also be changed
 # over Bluetooth with the CALLSIGN command.
 callsign = ""
+# The tuner's OLED: "4" is 128x64, "5" the same mounted the other way up; "2"
+# and "3" likewise for 128x32. Used only when a PIC has no settings of its own.
+oled_type = "5"

@@ -648,16 +648,19 @@ impl App {
     }
 
     fn update_module(&self, job: esp_update::Job, ctx: egui::Context) {
-        let client = self.live.lock().unwrap().client();
+        let (host, client) = {
+            let l = self.live.lock().unwrap();
+            (l.host.clone(), l.client())
+        };
         if let Some(c) = client {
-            esp_update::start(self.live.clone(), c, job, ctx);
+            esp_update::start(self.live.clone(), host, c, job, ctx);
         }
     }
 
     fn module_tab(&mut self, ui: &mut egui::Ui) {
-        let (connected, esp, job, pic) = {
+        let (connected, host, esp, job, pic) = {
             let l = self.live.lock().unwrap();
-            (l.connected, l.esp.clone(), l.esp_job.clone(), l.pic_job.clone())
+            (l.connected, l.host.clone(), l.esp.clone(), l.esp_job.clone(), l.pic_job.clone())
         };
         ui.label("Firmware of the ESP32 module itself. The tuner's own firmware is on the PIC firmware tab.");
         ui.add_space(6.0);
@@ -682,6 +685,9 @@ impl App {
         if let Some(f) = &info {
             let show = |b: &Option<api::Build>| b.as_ref().map(|b| b.to_string()).unwrap_or_else(|| "-".into());
             egui::Grid::new("esp").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.label("Module:");
+                ui.label(&host);
+                ui.end_row();
                 ui.label("Running:");
                 ui.label(show(&f.running));
                 ui.end_row();

@@ -77,10 +77,33 @@ impl Control {
     }
 }
 
+#[derive(Default)]
 pub struct Options {
     /// Also write the data EEPROM from the hex file (overwrites saved settings).
     pub write_eeprom: bool,
+    /// EEPROM cells 0 and 1 to use instead of the hex file's, which are for a
+    /// 1602 LCD: the display's I2C address and type. main.rs fills them in.
+    pub display: [u8; 2],
 }
+
+/// What happened to the settings in the PIC's data EEPROM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Settings {
+    Kept,
+    /// There were none, so the hex file's defaults were written.
+    Filled,
+    /// Replaced, as asked for with `write_eeprom`.
+    Replaced,
+    /// There are none, and the hex file has none either.
+    Missing,
+}
+
+/// EEPROM cell with the display type (0-5). FF means the settings were never
+/// written, or were erased; it is written last so that an interrupted write
+/// is noticed too.
+const TYPE_CELL: usize = 1;
+/// CONFIG1 bits CP and CPD, 0 = program memory / data EEPROM protected.
+const CP_BITS: u16 = 0x0180;
 
 pub type Progress<'a> = &'a mut dyn FnMut(&str, u8);
 
@@ -98,12 +121,28 @@ impl<'a> Icsp<'a> {
         ctl.oled_iso.set_high()?;
         dat.set_low()?;
         clk.set_low()?;
-        ctl.mclr_rst.set_high()?; // hold the PIC in reset
+        let mut p = Icsp { dat, clk, ctl };
+        p.raise_vpp()?;
+        Ok(p)
+    }
+
+    fn raise_vpp(&mut self) -> anyhow::Result<()> {
+        self.ctl.mclr_rst.set_high()?; // hold the PIC in reset
         wait_us(20_000);
-        ctl.mclr_rst.set_low()?; // release, then raise MCLR to Vpp within microseconds
-        ctl.vpp_en.set_high()?;
+        self.ctl.mclr_rst.set_low()?; // release, then raise MCLR to Vpp within microseconds
+        self.ctl.vpp_en.set_high()?;
         wait_us(5_000); // TENTH 250 us, plus Vpp rise
-        Ok(Icsp { dat, clk, ctl })
+        Ok(())
+    }
+
+    /// Leave program mode and enter it again, so that the PIC reads its
+    /// config words afresh.
+    fn reenter(&mut self) -> anyhow::Result<()> {
+        self.dat.set_low()?;
+        self.clk.set_low()?;
+        self.ctl.vpp_en.set_low()?;
+        wait_us(2_000); // Vpp falls before MCLR_RST may come on
+        self.raise_vpp()
     }
 
     fn bit(&mut self, one: bool) {
@@ -227,6 +266,7 @@ impl<'a> Icsp<'a> {
     /// One pass: erase, write and verify program memory. Returns the user IDs
     /// as read after the erase, for the error message if they don't verify.
     fn write_flash(&mut self, img: &Image, opt: &Options, progress: &mut dyn FnMut(&str, u8)) -> anyhow::Result<[u16; 4]> {
+        let locked = self.read_config_space().1[0] & CP_BITS != CP_BITS;
         // erase: with PC in config space this clears program memory, user IDs and config
         progress("erasing", 2);
         self.goto_config();
@@ -235,6 +275,11 @@ impl<'a> Icsp<'a> {
         if opt.write_eeprom {
             self.command(cmd::BULK_ERASE_DATA);
             wait_us(T_ERASE_US);
+        }
+        if locked {
+            // the erase cleared the lock; it takes effect on the next entry
+            log::info!("the PIC was read-protected");
+            self.reenter()?;
         }
 
         let erased_ids = self.read_user_ids();
@@ -323,7 +368,50 @@ impl<'a> Icsp<'a> {
         }
     }
 
-    pub fn program(&mut self, img: &Image, opt: &Options, progress: Progress) -> anyhow::Result<()> {
+    /// Write the hex file's data EEPROM, with `display` in cells 0 and 1, to
+    /// an erased EEPROM and verify it.
+    fn write_settings(&mut self, img: &Image, display: [u8; 2], progress: &mut dyn FnMut(&str, u8)) -> anyhow::Result<()> {
+        progress("writing EEPROM", 91);
+        let mut cells = img.eeprom.clone();
+        for (cell, v) in cells.iter_mut().zip(display) {
+            *cell = Some(v);
+        }
+        self.command(cmd::RESET_ADDR);
+        for (addr, b) in cells.iter().enumerate() {
+            if addr != TYPE_CELL {
+                self.write_cell(*b);
+            }
+            self.command(cmd::INC_ADDR);
+        }
+        self.command(cmd::RESET_ADDR);
+        self.inc(TYPE_CELL);
+        self.write_cell(cells[TYPE_CELL]);
+
+        progress("verifying EEPROM", 92);
+        self.command(cmd::RESET_ADDR);
+        for (addr, want) in cells.iter().enumerate() {
+            let got = (self.read_word(cmd::READ_DATA) & 0xFF) as u8;
+            if let Some(want) = *want {
+                if got != want {
+                    anyhow::bail!("EEPROM verify failed at 0x{addr:02X}: wrote 0x{want:02X}, read 0x{got:02X}");
+                }
+            }
+            self.command(cmd::INC_ADDR);
+        }
+        Ok(())
+    }
+
+    /// Write the EEPROM cell at the current address, if there is anything to write.
+    fn write_cell(&mut self, b: Option<u8>) {
+        if let Some(b) = b.filter(|&b| b != 0xFF) {
+            self.command(cmd::LOAD_DATA);
+            self.write_payload(b as u16);
+            self.command(cmd::BEGIN_INT);
+            wait_us(T_PROG_CFG_US);
+        }
+    }
+
+    pub fn program(&mut self, img: &Image, opt: &Options, progress: Progress) -> anyhow::Result<Settings> {
         progress("checking device", 0);
         let id = self.check_device()?;
         log::info!("PIC16F1938 found, rev {}", id & 0x1F);
@@ -341,35 +429,23 @@ impl<'a> Icsp<'a> {
             }
         };
 
-        // data EEPROM (before config, in case the config enables CPD)
-        if opt.write_eeprom {
-            progress("writing EEPROM", 52);
-            self.command(cmd::RESET_ADDR);
-            for b in &img.eeprom {
-                if let Some(b) = *b {
-                    if b != 0xFF {
-                        self.command(cmd::LOAD_DATA);
-                        self.write_payload(b as u16);
-                        self.command(cmd::BEGIN_INT);
-                        wait_us(T_PROG_CFG_US);
-                    }
-                }
-                self.command(cmd::INC_ADDR);
-            }
-        }
-
-        if opt.write_eeprom {
-            progress("verifying EEPROM", 90);
-            self.command(cmd::RESET_ADDR);
-            for (addr, want) in img.eeprom.iter().enumerate().take(EEPROM_BYTES) {
-                let got = (self.read_word(cmd::READ_DATA) & 0xFF) as u8;
-                if let Some(want) = *want {
-                    if got != want {
-                        anyhow::bail!("EEPROM verify failed at 0x{addr:02X}: wrote 0x{want:02X}, read 0x{got:02X}");
-                    }
-                }
-                self.command(cmd::INC_ADDR);
-            }
+        // Data EEPROM (before config, in case the config enables CPD). Looked
+        // at only now: on a protected chip it can't be read before the erase,
+        // and the erase may have cleared it.
+        let settings = if opt.write_eeprom {
+            Settings::Replaced
+        } else if self.read_eeprom(TYPE_CELL + 1)[TYPE_CELL] != 0xFF {
+            Settings::Kept
+        } else if img.has_eeprom() {
+            // an interrupted write may have left some cells
+            self.command(cmd::BULK_ERASE_DATA);
+            wait_us(T_ERASE_US);
+            Settings::Filled
+        } else {
+            Settings::Missing
+        };
+        if matches!(settings, Settings::Replaced | Settings::Filled) {
+            self.write_settings(img, opt.display, progress)?;
         }
 
         // User IDs, one word at a time in config space. They only hold the
@@ -419,7 +495,7 @@ impl<'a> Icsp<'a> {
             anyhow::bail!("firmware and config verified, but the user IDs did not: {e}");
         }
         progress("done", 100);
-        Ok(())
+        Ok(settings)
     }
 }
 

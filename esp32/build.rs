@@ -11,6 +11,7 @@ fn main() {
     let mut psk = String::new();
     let mut hostname = String::from("atu100");
     let mut callsign = String::new();
+    let mut oled_type = String::from("5");
 
     match std::fs::read_to_string(&path) {
         Ok(text) => {
@@ -34,6 +35,10 @@ fn main() {
                     "wifi_psk" => psk = value,
                     "hostname" => hostname = value,
                     "callsign" => callsign = value,
+                    "oled_type" => {
+                        assert!(matches!(value.as_str(), "2" | "3" | "4" | "5"), "cfg.toml: oled_type must be \"2\" to \"5\"");
+                        oled_type = value;
+                    }
                     other => println!("cargo:warning=cfg.toml: unknown setting '{other}' ignored"),
                 }
             }
@@ -50,6 +55,7 @@ fn main() {
     println!("cargo:rustc-env=ATU_CFG_WIFI_PSK={psk}");
     println!("cargo:rustc-env=ATU_CFG_HOSTNAME={hostname}");
     println!("cargo:rustc-env=ATU_CFG_CALLSIGN={callsign}");
+    println!("cargo:rustc-env=ATU_CFG_OLED_TYPE={oled_type}");
     embuild::espidf::sysenv::output();
     keep_bootloader();
 }

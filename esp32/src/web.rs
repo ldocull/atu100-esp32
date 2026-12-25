@@ -106,7 +106,7 @@ pub fn start(shared: SharedRef, nvs: EspDefaultNvsPartition, boot: std::time::In
                 Err((code, e)) => (code, error_json(&e)),
                 Ok(mut img) => {
                     img.stamp(); // so the PIC reports which firmware it runs
-                    queue_job(&shared, PicJob::Program(Box::new(img), Options { write_eeprom }))
+                    queue_job(&shared, PicJob::Program(Box::new(img), Options { write_eeprom, ..Default::default() }))
                 }
             };
             reply_json(req, code, &body)
@@ -599,7 +599,7 @@ const INDEX_HTML: &str = r##"<!DOCTYPE html>
  <p class="mono" id="fws">–</p>
  <p><input type="file" id="hexf" accept=".hex"></p>
  <h3>Automatic update</h3>
- <p class="note">The stored file is programmed into the PIC whenever the PIC runs different firmware, after 5 s with no RF. The tuner's display shows "PIC update" first. Settings in EEPROM are kept.</p>
+ <p class="note">The stored file is programmed into the PIC whenever the PIC runs different firmware, after 5 s with no RF. The tuner's display shows "PIC update" first. Settings in EEPROM are kept, or set to defaults if there are none.</p>
  <div class="row">
   <button onclick="store()">Store for auto-update</button>
   <button class="off" onclick="unstore()">Remove stored</button>
