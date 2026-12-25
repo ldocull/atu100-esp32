@@ -21,18 +21,24 @@ pub struct Image {
 }
 
 impl Image {
-    fn blank() -> Image {
-        Image {
-            prog: vec![BLANK; PROG_WORDS],
+    /// An image takes 32 KB in one piece, about half of what is free with
+    /// Wi-Fi and Bluetooth both running. Running out is an error here; a
+    /// plain `vec!` would restart the module.
+    fn blank() -> Result<Image, String> {
+        let mut prog = Vec::new();
+        prog.try_reserve_exact(PROG_WORDS).map_err(|_| "not enough free memory, try again".to_string())?;
+        prog.resize(PROG_WORDS, BLANK);
+        Ok(Image {
+            prog,
             prog_end: 0,
             user_id: [None; 4],
             config: [None; 2],
             eeprom: vec![None; EEPROM_BYTES],
-        }
+        })
     }
 
     pub fn parse(text: &str) -> Result<Image, String> {
-        let mut p = Parser::new();
+        let mut p = Parser::new()?;
         for line in text.lines() {
             if p.line(line)? {
                 break;
@@ -96,44 +102,80 @@ impl Image {
         self.user_id = fp_to_user_ids(self.fingerprint()).map(Some);
     }
 
-    /// Compact binary form for the ESP32's flash (see `from_bytes`).
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(8 + 2 * self.prog_end + 12 + 2 * EEPROM_BYTES);
-        v.extend_from_slice(IMG_MAGIC);
-        v.extend_from_slice(&(self.prog_end as u32).to_le_bytes());
-        for &w in &self.prog[..self.prog_end] {
-            v.extend_from_slice(&w.to_le_bytes());
-        }
-        for u in self.user_id.iter().chain(self.config.iter()) {
-            v.extend_from_slice(&u.unwrap_or(NONE16).to_le_bytes());
-        }
-        for e in &self.eeprom {
-            v.extend_from_slice(&e.map(|b| b as u16).unwrap_or(NONE16).to_le_bytes());
-        }
-        v
+    /// Length of the stored form (see `write_to`).
+    pub fn stored_len(&self) -> usize {
+        8 + 2 * self.prog_end + STORED_TAIL
     }
 
-    pub fn from_bytes(b: &[u8]) -> Result<Image, String> {
-        if b.len() < 8 || &b[..4] != IMG_MAGIC {
-            return Err("stored image: bad header".into());
+    /// Compact binary form for the ESP32's flash (see `read_from`), handed to
+    /// `out` in small pieces: there is no memory for a second whole copy.
+    pub fn write_to<E>(&self, mut out: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        let mut head = [0u8; 8];
+        head[..4].copy_from_slice(IMG_MAGIC);
+        head[4..].copy_from_slice(&(self.prog_end as u32).to_le_bytes());
+        out(&head)?;
+        let mut words = self.prog[..self.prog_end]
+            .iter()
+            .copied()
+            .chain(self.user_id.iter().chain(&self.config).map(|u| u.unwrap_or(NONE16)))
+            .chain(self.eeprom.iter().map(|e| e.map_or(NONE16, |b| b as u16)));
+        let mut buf = [0u8; PIECE];
+        loop {
+            let mut n = 0;
+            for (b, w) in buf.chunks_exact_mut(2).zip(&mut words) {
+                b.copy_from_slice(&w.to_le_bytes());
+                n += 2;
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            out(&buf[..n])?;
         }
-        let prog_end = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
-        if prog_end == 0 || prog_end > PROG_WORDS || b.len() != 8 + 2 * prog_end + 12 + 2 * EEPROM_BYTES {
+    }
+
+    /// Read back what `write_to` wrote, `len` bytes in all. `read` fills the
+    /// buffer it is given with the next bytes.
+    pub fn read_from(len: usize, mut read: impl FnMut(&mut [u8]) -> Result<(), String>) -> Result<Image, String> {
+        let mut head = [0u8; 8];
+        if len < head.len() {
             return Err("stored image: bad length".into());
         }
-        let mut words = b[8..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
-        let mut prog = vec![BLANK; PROG_WORDS];
-        for w in prog.iter_mut().take(prog_end) {
-            *w = words.next().unwrap() & 0x3FFF;
+        read(&mut head)?;
+        if &head[..4] != IMG_MAGIC {
+            return Err("stored image: bad header".into());
         }
+        let prog_end = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if prog_end == 0 || prog_end > PROG_WORDS || len != 8 + 2 * prog_end + STORED_TAIL {
+            return Err("stored image: bad length".into());
+        }
+        let mut img = Image::blank()?;
+        img.prog_end = prog_end;
+        let mut buf = [0u8; PIECE];
+        for part in img.prog[..prog_end].chunks_mut(PIECE / 2) {
+            let b = &mut buf[..2 * part.len()];
+            read(b)?;
+            for (w, c) in part.iter_mut().zip(b.chunks_exact(2)) {
+                *w = u16::from_le_bytes([c[0], c[1]]) & 0x3FFF;
+            }
+        }
+        let mut tail = [0u8; STORED_TAIL];
+        read(&mut tail)?;
+        let mut words = tail.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
         let mut opt = || words.next().filter(|&w| w != NONE16);
-        let user_id = [opt(), opt(), opt(), opt()];
-        let config = [opt(), opt()];
-        let eeprom = (0..EEPROM_BYTES).map(|_| opt().map(|w| w as u8)).collect();
-        Ok(Image { prog, prog_end, user_id, config, eeprom })
+        for w in img.user_id.iter_mut().chain(&mut img.config) {
+            *w = opt();
+        }
+        for e in img.eeprom.iter_mut() {
+            *e = opt().map(|w| w as u8);
+        }
+        Ok(img)
     }
 }
 
+/// User IDs, config words and EEPROM, two bytes each, after the program.
+const STORED_TAIL: usize = 2 * (4 + 2 + EEPROM_BYTES);
+/// Bytes handed over at a time; on the stack.
+const PIECE: usize = 256;
 const IMG_MAGIC: &[u8; 4] = b"PIC1";
 const NONE16: u16 = 0xFFFF;
 pub const FP_MASK: u64 = (1 << 56) - 1;
@@ -146,15 +188,9 @@ pub struct Parser {
     lineno: usize,
 }
 
-impl Default for Parser {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Parser {
-    pub fn new() -> Self {
-        Parser { img: Image::blank(), base: 0, saw_eof: false, lineno: 0 }
+    pub fn new() -> Result<Self, String> {
+        Ok(Parser { img: Image::blank()?, base: 0, saw_eof: false, lineno: 0 })
     }
 
     /// Feed one line. Returns true once the end-of-file record is seen.
@@ -223,4 +259,82 @@ pub fn fp_to_user_ids(fp: u64) -> [u16; 4] {
 
 pub fn user_ids_to_fp(u: [u16; 4]) -> u64 {
     u.iter().enumerate().fold(0, |a, (i, &w)| a | ((w as u64 & 0x3FFF) << (14 * i)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(prog_end: usize) -> Image {
+        let mut img = Image::blank().unwrap();
+        for (i, w) in img.prog[..prog_end].iter_mut().enumerate() {
+            *w = (i * 7 + 3) as u16 & 0x3FFF;
+        }
+        img.prog_end = prog_end;
+        img.config = [Some(0x2FE4), Some(0x1FFF)];
+        img.eeprom[1] = Some(4);
+        img.stamp();
+        img
+    }
+
+    fn stored(img: &Image) -> Vec<u8> {
+        let mut v = Vec::new();
+        img.write_to(|b| -> Result<(), ()> {
+            v.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        v
+    }
+
+    fn read(mut b: &[u8]) -> Result<Image, String> {
+        Image::read_from(b.len(), |out| {
+            let (now, rest) = b.split_at_checked(out.len()).ok_or("read past the end")?;
+            out.copy_from_slice(now);
+            b = rest;
+            Ok(())
+        })
+    }
+
+    /// Modules in use hold images in this form, so it must not change.
+    #[test]
+    fn stored_form() {
+        for end in [1, 127, 128, 129, 5000, PROG_WORDS] {
+            let img = image(end);
+            let mut want = b"PIC1".to_vec();
+            want.extend((end as u32).to_le_bytes());
+            want.extend(img.prog[..end].iter().flat_map(|w| w.to_le_bytes()));
+            want.extend(img.user_id.iter().chain(&img.config).flat_map(|u| u.unwrap_or(0xFFFF).to_le_bytes()));
+            want.extend(img.eeprom.iter().flat_map(|e| e.map_or(0xFFFF, |b| b as u16).to_le_bytes()));
+            let got = stored(&img);
+            assert_eq!(got.len(), img.stored_len());
+            assert!(got == want, "prog_end {end}");
+        }
+    }
+
+    #[test]
+    fn stored_and_read_back() {
+        for end in [1, 128, 129, PROG_WORDS] {
+            let img = image(end);
+            let back = read(&stored(&img)).unwrap();
+            assert!(back.prog == img.prog);
+            assert_eq!(back.prog_end, end);
+            assert_eq!((back.user_id, back.config), (img.user_id, img.config));
+            assert_eq!(back.eeprom, img.eeprom);
+            assert_eq!(back.fingerprint(), img.fingerprint());
+        }
+    }
+
+    #[test]
+    fn damaged_is_refused() {
+        let good = stored(&image(500));
+        assert!(read(&good[..good.len() - 2]).is_err());
+        assert!(read(&good[..4]).is_err());
+        let mut bad = good.clone();
+        bad[0] = b'X';
+        assert!(read(&bad).is_err());
+        let mut bad = good;
+        bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read(&bad).is_err());
+    }
 }
