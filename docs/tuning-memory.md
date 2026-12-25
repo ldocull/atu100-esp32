@@ -2,9 +2,12 @@
 
 Goal: when the radio changes frequency, the tuner is already close to a
 match before RF arrives, so the amplifier (GPA100) sees a good load from the
-first keying. Status: design, with the maths written (`esp32/src/tune_memory.rs`, not yet
-wired into the firmware) and checked in simulation (`tools/tune_sim`,
-results below).
+first keying. Status: in the firmware. The maths is `esp32/src/tune_memory.rs`,
+checked in simulation (`tools/tune_sim`, results below); saving and recalling
+is `esp32/src/memory.rs`, with tests (`cargo test --release` in
+`tools/tune_sim`). README "Band memory" says how to use it. Not built yet:
+finishing the tune with a local search, marking old points stale, and the
+start-up calibration.
 
 ## The idea (WR9R)
 
@@ -151,6 +154,16 @@ What it shows:
   than 10, against a full autotune.
 - **Strays matter only on the high bands**, and the 100 Ω calibration
   above deals with them.
+
+## What the firmware does
+
+- The same 3 kHz cell: the saved relays, exactly as they were.
+- Between two saved points: a straight line in R and X, re-solved.
+- Beyond the last point: the line too, but only as far out as the two nearest
+  points are apart. Further than that, the nearest point's impedance.
+- Only a band known (a button): the newest setting saved in that band.
+- Points are kept in NVS, one blob per band, at most 24. The `tunemem`
+  partition stays reserved.
 
 ## Safety rules
 

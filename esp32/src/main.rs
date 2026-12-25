@@ -9,15 +9,22 @@
 //! - PIC firmware uploaded to /api/pic/firmware is kept in flash and
 //!   programmed into the PIC automatically whenever the PIC's firmware
 //!   fingerprint differs (and no RF is present).
+//! - The ESP32's own firmware is updated over Wi-Fi too (ota.rs).
+//! - Good tunes are remembered by band and frequency, and set again before
+//!   transmitting (memory.rs).
 //! - Wi-Fi with a setup access point; the IP address is shown on the
 //!   tuner's display. Web page at http://<ip>/.
 
 mod hex;
 mod icsp;
 mod link;
+mod memory;
+mod memory_io;
 mod oled;
 mod oled_core;
+mod ota;
 mod store;
+mod tune_memory;
 mod web;
 mod wifi;
 
@@ -52,6 +59,8 @@ pub const CONFIG: Config = Config {
 
 /// The PIC is "online" if a status frame arrived within this time.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(3);
+/// From a status frame to loading the reply (see run_i2c).
+const FRAME_SWAP_WAIT_US: u32 = 3_000;
 /// No RF and no tune for this long before an automatic update.
 const QUIET_BEFORE_FLASH: Duration = Duration::from_secs(5);
 /// With no word from the PIC this long after boot, look at it over ICSP.
@@ -73,6 +82,10 @@ pub struct Shared {
     pub quiet_since: Option<Instant>,
     /// display type the PIC reported (EEPROM cell 1)
     pub disp_type: u8,
+    /// new ESP32 firmware is arriving or waiting for the restart: leave the PIC alone
+    pub esp_update: bool,
+    /// saved tunes, and the band or frequency the radio is on
+    pub mem: memory::Memory,
 }
 
 pub enum PicJob {
@@ -111,6 +124,16 @@ impl Shared {
         self.last_rx.is_some_and(|t| t.elapsed() < ONLINE_TIMEOUT)
     }
 
+    /// RF present or a tune running, as far as the PIC tells us.
+    pub fn rf(&self) -> bool {
+        self.online() && self.status.is_some_and(|s| s.busy())
+    }
+
+    /// The PIC is being programmed, or is about to be.
+    pub fn pic_busy(&self) -> bool {
+        self.pic.job.is_some() || matches!(self.pic.state, "queued" | "busy")
+    }
+
     /// Fingerprint of the firmware in the PIC, from its status frames.
     pub fn pic_fp(&self) -> Option<u64> {
         self.status.and_then(|s| s.user_id).map(hex::user_ids_to_fp)
@@ -136,12 +159,18 @@ struct Bus {
     led: PinDriver<'static, AnyOutputPin, Output>,
 }
 
+// Name, version and build time in the image, where ota.rs reads them.
+#[allow(unexpected_cfgs)]
+mod app_desc {
+    esp_idf_svc::sys::esp_app_desc!(true);
+}
+
 pub type SharedRef = Arc<Mutex<Shared>>;
 
 fn main() -> Result<()> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    log_running_slot();
+    ota::start_guard();
 
     let p = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;
@@ -157,6 +186,7 @@ fn main() -> Result<()> {
         Err(e) => warn!("stored PIC firmware: {e}"),
     }
 
+    let boot = Instant::now();
     let shared: SharedRef = Arc::new(Mutex::new(Shared {
         status: None,
         last_rx: None,
@@ -167,7 +197,10 @@ fn main() -> Result<()> {
         link_up: false,
         quiet_since: None,
         disp_type: 2,
+        esp_update: false,
+        mem: memory_io::load(&nvs),
     }));
+    ota::set_shared(shared.clone());
 
     // ---- PROG header: control outputs first, in their safe state
     let mut ctl = Control {
@@ -184,7 +217,7 @@ fn main() -> Result<()> {
         std::thread::Builder::new()
             .name("pic-link".into())
             .stack_size(12 * 1024)
-            .spawn(move || link_task(bus, shared))?;
+            .spawn(move || link_task(bus, shared, boot))?;
     }
 
     // ---- Wi-Fi
@@ -198,13 +231,33 @@ fn main() -> Result<()> {
     }
 
     // ---- Web server (must stay alive)
-    let _server = web::start(shared.clone(), nvs.clone())?;
+    let _server = web::start(shared.clone(), nvs.clone(), boot)?;
 
     // ---- Keep Wi-Fi up, and keep the display informed
     let mut last_try = Instant::now();
     let mut last_setup_msg = Instant::now();
+    let mut healthy_since: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        memory_io::flush(&shared, &nvs);
+        if ota::on_trial() {
+            // Keep new firmware once it can be reached the way it is set up
+            // to be. The setup access point standing in for a network that
+            // could not be joined does not count.
+            let reachable = {
+                let s = shared.lock().unwrap();
+                match s.wifi.mode {
+                    "client" => wifi.is_connected().unwrap_or(false),
+                    "setup" => s.wifi.ssid.is_empty(),
+                    _ => false,
+                }
+            };
+            if !reachable {
+                healthy_since = None;
+            } else if healthy_since.get_or_insert_with(Instant::now).elapsed() >= ota::HEALTHY_FOR {
+                ota::confirm();
+            }
+        }
         let mode = shared.lock().unwrap().wifi.mode;
         match mode {
             "client" => {
@@ -228,6 +281,7 @@ fn main() -> Result<()> {
                     last_try = Instant::now();
                     if wifi.connect().is_ok() {
                         info!("network reachable again: restarting in normal mode");
+                        ota::confirm(); // a restart would end the trial, and Wi-Fi works
                         std::thread::sleep(Duration::from_millis(500));
                         esp_idf_svc::hal::reset::restart();
                     }
@@ -247,8 +301,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn link_task(mut bus: Bus, shared: SharedRef) {
-    let boot = Instant::now();
+fn link_task(mut bus: Bus, shared: SharedRef, boot: Instant) {
     loop {
         if let Err(e) = run_i2c(&mut bus, &shared, boot) {
             warn!("I2C slave error: {e}");
@@ -287,6 +340,7 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
         if last_check.elapsed() > Duration::from_millis(500) {
             last_check = Instant::now();
             let mut s = shared.lock().unwrap();
+            s.outbox.expire(); // also while the PIC is silent
             if let Some(job) = auto_update_check(&mut s, boot) {
                 s.pic.job = Some(job);
                 s.pic.state = "queued";
@@ -302,7 +356,7 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
         }
         let Some(st) = link::take_latest_status(&mut buf) else { continue };
 
-        let frame = {
+        {
             let mut s = shared.lock().unwrap();
             if !s.online() {
                 s.link_up = true; // PIC (re)started talking
@@ -316,13 +370,19 @@ fn run_i2c(bus: &mut Bus, shared: &SharedRef, boot: Instant) -> Result<()> {
                 s.disp_type = t;
             }
             s.outbox.on_status(&st);
+            s.outbox.expire();
             s.status = Some(st);
             s.last_rx = Some(Instant::now());
-            s.outbox.frame()
-        };
+        }
+        memory_io::on_status(shared, &st, boot.elapsed());
+        let frame = shared.lock().unwrap().outbox.frame();
 
         // Replace whatever is waiting in the TX FIFO with the current
-        // command frame; the PIC reads it on its next pass.
+        // command frame, but not while the PIC reads it: a swap mid-read
+        // garbles the frame. The first PIC firmware reads within 2 ms of its
+        // status (and gets the frame loaded on the pass before); later ones
+        // pause 8 ms first and get this one.
+        icsp::wait_us(FRAME_SWAP_WAIT_US);
         unsafe {
             esp_idf_svc::sys::i2c_reset_tx_fifo(0);
         }
@@ -352,7 +412,8 @@ fn heartbeat(t: Duration, wifi_ok: bool, tuner: bool) -> bool {
 /// Decide whether to start an automatic update (or an ICSP look at a
 /// silent PIC). Called twice a second from the link task.
 fn auto_update_check(s: &mut Shared, boot: Instant) -> Option<PicJob> {
-    if s.pic.job.is_some() || s.pic.state == "busy" {
+    // While new ESP32 firmware is on trial the module may restart at any time.
+    if s.pic_busy() || s.esp_update || ota::on_trial() {
         return None;
     }
     if !s.online() {
@@ -519,18 +580,4 @@ fn draw_blank_hint(bus: &mut Bus, shared: &SharedRef, d: oled::DisplaySettings) 
         warn!("OLED: {e}");
     }
     let _ = bus.ctl.mclr_rst.set_low();
-}
-
-/// Logs which app slot is running (ota_0 / ota_1, see partitions.csv).
-fn log_running_slot() {
-    use esp_idf_svc::sys;
-    unsafe {
-        let p = sys::esp_ota_get_running_partition();
-        if p.is_null() {
-            log::warn!("running partition unknown");
-            return;
-        }
-        let label = std::ffi::CStr::from_ptr((*p).label.as_ptr()).to_string_lossy();
-        log::info!("running from app slot {label} at {:#x}", (*p).address);
-    }
 }

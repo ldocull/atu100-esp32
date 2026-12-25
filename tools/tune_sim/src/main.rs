@@ -13,6 +13,11 @@
 #[path = "../../../esp32/src/tune_memory.rs"]
 mod tune_memory;
 
+/// Not used here; this is where its tests run: `cargo test --release`.
+#[cfg(test)]
+#[path = "../../../esp32/src/memory.rs"]
+mod memory;
+
 use std::f32::consts::PI;
 use tune_memory::*;
 

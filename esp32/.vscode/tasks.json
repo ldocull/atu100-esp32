@@ -9,6 +9,13 @@
             "problemMatcher": ["$rustc"]
         },
         {
+            "label": "ESP32: Build .bin for Wi-Fi update",
+            "type": "shell",
+            "command": "espflash save-image --chip esp32 D:/atu-tgt/xtensa-esp32-espidf/release/atu100-esp32 D:/atu-tgt/atu100-esp32.bin",
+            "dependsOn": "ESP32: Build",
+            "problemMatcher": []
+        },
+        {
             "label": "ESP32: Flash + monitor",
             "type": "shell",
             "command": "cargo run --release",

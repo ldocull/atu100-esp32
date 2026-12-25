@@ -3,7 +3,9 @@
 // The PIC is the only bus master. The ESP32 is an I2C slave at ESP_ADDR.
 // Once per main-loop pass the PIC:
 //   1. writes a STATUS frame to the ESP32, then
-//   2. reads a COMMAND frame back.
+//   2. pauses ESP_TURNAROUND_MS while the ESP32 loads its reply
+//      (it does so about 3 ms after the status), then
+//   3. reads a COMMAND frame back.
 // Each command carries a sequence number. The PIC runs a command once,
 // then echoes its sequence number as ack_seq in the next STATUS frame so
 // the ESP32 knows it was done. A missing ESP32 (address NACK) is ignored.
@@ -44,6 +46,7 @@
 #define ESP_STATUS_LEN    24
 #define ESP_CMD_MAGIC     0x5A
 #define ESP_CMD_LEN       7
+#define ESP_TURNAROUND_MS 8         // PIC's pause between STATUS and COMMAND
 
 // status flags
 #define ESP_F_AUTO        0x01
@@ -66,6 +69,7 @@
 #define ESP_CMD_TEXT_CLR  7         // fill the text buffer with spaces
 #define ESP_CMD_TEXT_PUT  8         // arg0 index (0-63), arg1-2 two characters
 #define ESP_CMD_TEXT_SHOW 9         // arg0 seconds to show (0 = normal screen now)
+#define ESP_CMD_SET_LC_NO_RF 10     // like SET_LC, but skipped (and acked) if there is RF
 
 #define ESP_TEXT_LINES    4
 #define ESP_TEXT_COLS     16

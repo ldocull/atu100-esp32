@@ -114,14 +114,99 @@ Web API: `GET /api/status` (JSON), `POST /api/cmd?c=tune|reset|wake`,
 `?c=bypass&on=0|1`, `?c=auto&on=0|1`, `?c=set&ind=0-127&cap=0-127&sw=0|1`;
 `GET|POST|DELETE /api/pic/firmware` (stored firmware, see below);
 `GET /api/wifi`, `POST /api/wifi` (form fields `ssid`, `psk`),
-`POST /api/wifi/forget`.
+`POST /api/wifi/forget`; `GET|POST /api/esp/firmware` and
+`POST /api/esp/rollback` (the ESP32's own firmware, see below);
+`POST /api/freq` and `/api/memory` (next section).
+
+### Band memory
+
+The tuner can't measure frequency, so it has to be told where the radio is.
+Then it sets the last good L/C for that spot before you transmit, instead of
+tuning from wherever the relays were. There are three ways to tell it:
+
+- **Band buttons** on the Tuner tab of the Windows app, or on the module's web
+  page. Press one after changing band on the radio.
+- **Follow the radio** in the Windows app: it reads the frequency from Hamlib
+  `rigctld`, port 4532. GPA100 Server runs one, so with that open just tick
+  the box; the server needs no change.
+- **Another program**: `FREQ <hz>` on the TCP bridge, or
+  `POST /api/freq?hz=<hz>` to the module. Send it on every change and repeat it
+  every few seconds.
+
+How it behaves:
+
+- Relays only switch when there is no RF: the PIC measures again just before
+  it acts, and skips the change at 1 W or more. It takes about half a second, so
+  give it a second or two after changing band before keying, or it autotunes.
+  This needs the PIC firmware from this version as well.
+- A match is saved once SWR has been steady at 2.0 or better for about 1.5 s
+  of transmitting, however it was found (Auto, TUNE, or by hand).
+- After a band button or TUNE, one transmission is saved. Later ones aren't,
+  so a radio moved to another band without telling the tuner doesn't spoil
+  what is saved. While a program repeats the frequency, saving stays on.
+- With a frequency, settings are kept per 3 kHz, up to 24 per band, and the
+  ones in between are estimated ([how](docs/tuning-memory.md)). With a button
+  there is one per band.
+- Nothing saved for a band: the relays are left alone.
+- With a different antenna, **Forget** the band, or just tune again.
+
+Web API: `POST /api/freq?hz=<hz>` or `?band=20m`; `GET /api/memory` lists what
+is saved, `POST /api/memory` saves the present L/C, `DELETE
+/api/memory?band=20m|all` forgets. `/api/status` adds `freq`, `band`,
+`band_note` and `saved_bands`. The memory is in NVS, so firmware updates over
+Wi-Fi or USB keep it; `--erase-parts nvs` clears it.
+
+### Updating the ESP32 over Wi-Fi
+
+After one USB flash of a version that has this, the ESP32's own firmware can
+be updated without the cable:
+
+1. Run `build-all.bat`. It makes `D:\atu-tgt\atu100-esp32.bin`. (The
+   `ESP32: Build` task alone doesn't make that file; the task
+   **ESP32: Build .bin for Wi-Fi update** does.)
+2. In ATU-100 Panel open **Module firmware**, check the build time shown for
+   the file, and press **Update module**. Or open the module's web page,
+   expand **Module firmware (ESP32)**, pick the file and press
+   **Update module**.
+3. The module restarts by itself. Leave it on for a minute.
+
+The new version goes into the app slot that isn't running, so the version
+that works stays in the module. The file is checked before it is used, and
+the new version then runs on trial: once it has been on Wi-Fi for 20 s it is
+kept. If it crashes or is switched off before that, or isn't on Wi-Fi within
+3 minutes, the module goes back to the version before it, and the app and
+the page say so. **Go back to previous** does the same by hand.
+
+Things to know:
+
+- **The first USB flash must include the bootloader**, because the bootloader
+  does the going back. `ESP32: Flash + monitor` does that: `esp32/espflash.toml`
+  names the bootloader from this build. It also clears `otadata`, so that the
+  version flashed over USB is the one that starts. Saved Wi-Fi and the stored
+  PIC firmware are kept.
+- If your router is off during the restart, a good version is given up too.
+  Just update again.
+- An update is refused while the PIC is being programmed or there is RF, and
+  the restart waits for RF to stop. The PIC isn't updated during the trial.
+- Older versions, which can't be updated over Wi-Fi, are refused; use USB to
+  go back to one.
+- Anyone on your network can update the module, as with the PIC firmware.
+
+From a PC without the app (the header is required; it stops other web sites
+from sending firmware through your browser):
+
+```powershell
+curl.exe -H "X-ATU-Update: 1" --data-binary "@D:/atu-tgt/atu100-esp32.bin" http://atu100/api/esp/firmware
+curl.exe http://atu100/api/esp/firmware
+```
 
 ### Programming the PIC from the ESP32
 
 Open the web page, expand **PIC firmware**, pick `pic/build/ATU100-ESP32.hex`
 and press **Program PIC**. The ESP32 stops the I2C link, puts ~8.5 V on MCLR,
 and checks the device ID; it refuses anything that isn't a PIC16F1938. It
-then erases and writes flash, verifies it, and writes the config words last.
+then erases and writes flash (8 words at a time), verifies it, and writes the user
+IDs and config words last.
 It keeps the EEPROM (your settings) unless **Also write EEPROM** is ticked.
 Then it resets the PIC, which boots the new firmware. It needs the 12 V
 supply. **Read chip ID** checks the wiring without changing anything.
@@ -187,6 +272,7 @@ The exe is `pc\target\release\atu100-panel.exe`; it needs nothing else.
   **Connect**.
 - **Tabs:** Tuner (SWR, power, L/C, Tune / Bypass / Auto / Reset, manual
   L/C), PIC firmware (store for auto-update, program once, read chip ID),
+  Module firmware (update the ESP32 itself, go back to the previous version),
   Wi-Fi (join another network, forget), Bridge, Log.
 - **Settings** are kept in `%APPDATA%\ATU100-Panel\settings.json`.
 
@@ -198,12 +284,14 @@ computers" are on the Bridge tab) and send one command per line:
 
 | Command | Reply |
 |---|---|
-| `STATUS` | `STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0` (or `module=1 tuner=0`, `module=0 tuner=0`) |
+| `STATUS` | `STATUS module=1 tuner=1 swr=1.25 power=12.3 l_uh=1.20 c_pf=100 ind=5 cap=12 sw=1 auto=1 bypass=0 tuning=0 overload=0 freq=14074000 band=20m` (or `module=1 tuner=0`, `module=0 tuner=0`) |
 | `WATCH ON` / `WATCH OFF` | `OK`, then a `STATUS` line whenever it changes |
 | `TUNE` | `OK` |
 | `BYPASS ON` / `BYPASS OFF`, `AUTO ON` / `AUTO OFF` | `OK` |
 | `SET <ind> <cap> <sw>` | `OK` (0-127, 0-127, 0/1) |
 | `RESET`, `WAKE` | `OK` |
+| `FREQ <hz>`, `BAND <name>` | `OK band=20m`; recalls the saved L/C (see [Band memory](#band-memory)) |
+| `FREQ`, `BAND` | `FREQ 14074000 band=20m` or `FREQ none`; `BAND 20m` or `BAND none` |
 | `HELP`, `QUIT` | command list, `BYE` |
 
 Errors are `ERR <message>`.
@@ -212,12 +300,9 @@ Errors are `ERR <message>`.
 
 This app is meant to grow into the
 [gpa100_server](https://github.com/ldocull/gpa100_server) role (same Rust /
-eframe stack): read the rig's frequency through Hamlib `rigctld`, drive the
-GPA100 amplifier's band over Bluetooth, and preset the tuner's L/C for the
-new frequency while the radio is in receive, so the match is already there
-when PTT keys the amp. The tuner itself has no frequency input, so that
-needs a table of frequency → L/C learned from successful tunes, applied
-with `SET` only while PTT is off (never switch relays under RF).
+eframe stack). Reading the rig's frequency through Hamlib `rigctld` and
+presetting the tuner from it are done (see [Band memory](#band-memory)).
+Driving the GPA100 amplifier's band over Bluetooth is still to do.
 
 
 ### Planned: whole-system updates over Wi-Fi
@@ -227,10 +312,8 @@ downloadable update file, and a small applet (in the Windows app, or the
 module's web page) that updates the whole system, ESP32 and PIC, with no
 USB. End users never open the box.
 
-- ESP32: OTA through esp-idf's two app slots (`ota_0` / `ota_1` +
-  `otadata`). The new image is uploaded over HTTP, written to the idle
-  slot, checked, and booted; if it fails to come up and confirm itself,
-  the bootloader rolls back to the old one.
+- ESP32: done, see **Updating the ESP32 over Wi-Fi**. The update file would
+  carry its `.bin`.
 - PIC: already handled. The update file carries the PIC hex too, which goes
   into `pichex`, and the existing automatic update programs the tuner.
 - **Flash layout:** done. `esp32/partitions.csv` now has two 1.75 MB app

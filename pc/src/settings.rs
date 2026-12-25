@@ -13,13 +13,16 @@ pub struct Settings {
     pub bridge_port: u16,
     /// Accept bridge connections from other computers, not just this one.
     pub bridge_lan: bool,
+    /// Follow the radio through Hamlib rigctld.
+    pub follow: bool,
+    pub rigctld: String,
     /// Last folder a .hex file was opened from.
     pub hex_dir: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { host: String::new(), bridge_enabled: true, bridge_port: 4590, bridge_lan: false, hex_dir: String::new() }
+        Settings { host: String::new(), bridge_enabled: true, bridge_port: 4590, bridge_lan: false, follow: false, rigctld: "127.0.0.1:4532".into(), hex_dir: String::new() }
     }
 }
 

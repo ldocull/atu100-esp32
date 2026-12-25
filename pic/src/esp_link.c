@@ -2,6 +2,7 @@
 // Protocol described in esp_link.h.
 #include "esp_link.h"
 #include "oled_control.h"
+#include "compat.h"
 
 static uint8_t ack_seq = 0;      // last command sequence handled
 static uint8_t pending_seq = 0;  // sequence of the command handed to the caller
@@ -69,6 +70,10 @@ uint8_t esp_link_exchange(const esp_status_t *st, esp_cmd_t *cmd)
     }
     for (i = 0; i < ESP_STATUS_LEN; i++) Soft_I2C_Write(tx[i]);
     Soft_I2C_Stop();
+
+    // The ESP32 swaps the frame in its TX FIFO when it gets the status; a
+    // read that overlaps the swap comes back garbled.
+    Delay_ms(ESP_TURNAROUND_MS);
 
     // read command
     Soft_I2C_Start();

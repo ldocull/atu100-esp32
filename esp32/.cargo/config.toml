@@ -6,7 +6,9 @@ target-dir = "D:/atu-tgt"
 
 [target.xtensa-esp32-espidf]
 linker = "ldproxy"
-runner = "espflash flash --monitor"
+# USB always writes the first app slot. Clearing otadata makes that the one
+# that starts, also when a Wi-Fi update had moved on to the second.
+runner = "espflash flash --monitor --erase-parts otadata"
 rustflags = ["--cfg", "espidf_time64"]
 
 [unstable]
