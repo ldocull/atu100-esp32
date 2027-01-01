@@ -1,5 +1,7 @@
 # ATU100-ESP32
 
+The ATU100-ESP32 converts a typical ATU-100 (N7DDC) into a frequency-agile tuner over WiFi or Bluetooth. The ESP32 works as a manager to the ATU-100, remembering tunings for previously learned frequencies and provides instant band switching. When paired with an Amplifier like a GPA100 Xiegu, a controller app like the GPA100_Server (https://github.com/ldocull/gpa100_server) allows the amp and tuner to switch together preventing SWR faults at the amp. If the antenna changes, the ATU100-ESP32 automatically (or manually) relearns the new tunings.
+
 N7DDC ATU-100 Extended board (PIC16F1938) with Wi-Fi remote control and
 in-circuit PIC programming from an ESP32-DevKitC-32E on an interface board. Open `ATU100-ESP32.code-workspace` in VS Code.
 <img width="3024" height="4032" alt="IMG_4444" src="https://github.com/user-attachments/assets/741e89f8-5a05-4960-90fa-bd4df22ff0be" />
