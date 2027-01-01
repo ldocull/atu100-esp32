@@ -2,6 +2,8 @@
 
 N7DDC ATU-100 Extended board (PIC16F1938) with Wi-Fi remote control and
 in-circuit PIC programming from an ESP32-DevKitC-32E on an interface board. Open `ATU100-ESP32.code-workspace` in VS Code.
+<img width="3024" height="4032" alt="IMG_4444" src="https://github.com/user-attachments/assets/741e89f8-5a05-4960-90fa-bd4df22ff0be" />
+<img width="4032" height="3024" alt="IMG_4434" src="https://github.com/user-attachments/assets/aaa44274-63c8-4bc3-a4ca-2a53fdbfc70a" />
 
 | Folder   | What                                                              |
 |----------|-------------------------------------------------------------------|
